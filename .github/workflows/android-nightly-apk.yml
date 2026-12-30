@@ -86,11 +86,10 @@ jobs:
           EVENT_PATH: ${{ github.event_path }}
         run: |
           # Scheduled runs carry no inputs, so fall back to the documented
-          # defaults for each knob. has() rather than // matters here: a
-          # boolean input explicitly set to false must not read as unset.
+          # defaults for each knob. Explicit false must not read as unset.
           input() {
             jq -r --arg name "$1" --arg fallback "$2" \
-              'if (.inputs // {}) | has($name) then (.inputs[$name] | tostring) else $fallback end' \
+              '((.inputs // {})[$name] | if . == null or . == "" then $fallback else . end) | tostring' \
               "$EVENT_PATH"
           }
           {
@@ -138,7 +137,8 @@ jobs:
         env:
           REPOSITORY: ${{ steps.opts.outputs.repository }}
         run: |
-          git clone --depth 500 --branch main --single-branch "$REPOSITORY" "$SOURCE_DIR"
+          repo="${REPOSITORY:-https://github.com/mozilla-firefox/firefox.git}"
+          git clone --depth 500 --branch main --single-branch "$repo" "$SOURCE_DIR"
           git -C "$SOURCE_DIR" log --oneline -1
 
       # Only meaningful on GitHub-hosted runners, whose pre-installed toolchains
