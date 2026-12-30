@@ -29,11 +29,6 @@ on:
         required: false
         type: string
         default: https://github.com/mozilla-firefox/firefox.git
-      ref:
-        description: Branch, tag or commit to build (blank = mozilla central main)
-        required: false
-        type: string
-        default: ""
       arm64_only:
         description: Restrict the ABI splits to arm64-v8a
         required: false
@@ -100,7 +95,6 @@ jobs:
           }
           {
             echo "repository=$(input repository https://github.com/mozilla-firefox/firefox.git)"
-            echo "ref=$(input ref '')"
             echo "arm64_only=$(input arm64_only true)"
             echo "disable_optimization=$(input disable_optimization false)"
             echo "official=$(input official false)"
@@ -143,20 +137,8 @@ jobs:
       - name: Clone source tree
         env:
           REPOSITORY: ${{ steps.opts.outputs.repository }}
-          REF: ${{ steps.opts.outputs.ref }}
         run: |
-          if [ -z "$REF" ]; then
-            git clone --depth 500 --single-branch "$REPOSITORY" "$SOURCE_DIR"
-          elif git clone --depth 500 --branch "$REF" --single-branch \
-               "$REPOSITORY" "$SOURCE_DIR"; then
-            : # ref was a branch or tag
-          else
-            # --branch rejects bare commit ids, so fall back to fetching one.
-            rm -rf "$SOURCE_DIR"
-            git clone --depth 500 "$REPOSITORY" "$SOURCE_DIR"
-            git -C "$SOURCE_DIR" fetch --depth 500 origin "$REF"
-            git -C "$SOURCE_DIR" checkout --detach FETCH_HEAD
-          fi
+          git clone --depth 500 --branch main --single-branch "$REPOSITORY" "$SOURCE_DIR"
           git -C "$SOURCE_DIR" log --oneline -1
 
       # Only meaningful on GitHub-hosted runners, whose pre-installed toolchains
