@@ -10,6 +10,16 @@ name: Android Nightly APK
 # falls back to signingConfigs.debug for every non-MOZ_AUTOMATION build.
 #
 # MOZ_AUTOMATION must therefore stay unset: setting it leaves the APK unsigned.
+#
+# Runner selection: the job targets ubuntu-24.04-arm by default -- the artifact
+# is arm64-v8a, and the ARM64 hosted pool is a separate capacity pool from
+# ubuntu-latest (x64). Override via the repo variable ANDROID_RUNS_ON (a JSON
+# label array, e.g. ["ubuntu-24.04"] or ["self-hosted", "linux"]) without
+# touching this file. Nothing in this build relies on preinstalled runner
+# toolchains -- mach bootstrap fetches the JDK, Android SDK and bundletool
+# itself -- so any sufficiently roomy Linux box works; the preflight step below
+# checks exactly that. Cache keys include runner.arch so ARM and x64 runs never
+# share JDK/SDK/gradle caches.
 
 on:
   workflow_dispatch:
@@ -71,7 +81,7 @@ env:
 jobs:
   build:
     name: Fenix nightly (arm64-v8a)
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.ANDROID_RUNS_ON || '["ubuntu-24.04-arm"]') }}
     timeout-minutes: 150
 
     steps:
@@ -108,6 +118,26 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
+      # Preflight for self-hosted runners: the build only needs these basic
+      # tools plus lots of disk. Fail early with a clear message instead of
+      # hanging or dying mid-build. Harmless (no-op) on GitHub-hosted runners.
+      - name: Check host tools and disk
+        run: |
+          missing=""
+          for tool in git python3 jq curl unzip tar sha256sum; do
+            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::host is missing:$missing -- install them or unset ANDROID_RUNS_ON to use GitHub-hosted runners"
+            exit 1
+          fi
+          avail_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc '0-9')
+          echo "disk free under \$HOME: ${avail_gb}GB"
+          if [ "${avail_gb:-0}" -lt 40 ]; then
+            echo "::error::an artifact-mode Fenix build needs roughly 40GB free; found ${avail_gb}GB"
+            exit 1
+          fi
+
       # Artifact mode walks back through history looking for a commit with
       # published native-code artifacts, so the clone needs real depth.
       - name: Clone source tree
@@ -129,17 +159,21 @@ jobs:
           fi
           git -C "$SOURCE_DIR" log --oneline -1
 
-      # The pre-installed toolchains are far more than an Android artifact-mode
-      # build needs, and the runner disk is tight.
+      # Only meaningful on GitHub-hosted runners, whose pre-installed toolchains
+      # are far more than this build needs and crowd a tight disk. Skipped
+      # silently on self-hosted machines (no passwordless sudo, and nothing
+      # preinstalled to remove).
       - name: Reclaim disk space
         run: |
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/.ghcup \
-            /usr/local/swift \
-            /usr/local/lib/android \
-            /opt/az \
-            /usr/local/share/powershell || true
+          if sudo -n true 2>/dev/null; then
+            sudo rm -rf \
+              /usr/share/dotnet \
+              /usr/local/.ghcup \
+              /usr/local/swift \
+              /usr/local/lib/android \
+              /opt/az \
+              /usr/local/share/powershell || true
+          fi
           df -h "$HOME"
 
       - name: Restore toolchain cache
@@ -152,9 +186,9 @@ jobs:
             ~/.mozbuild/toolchains
             ~/.mozbuild/android-sdk-linux/**
             !~/.mozbuild/android-sdk-linux/system-images
-          key: android-toolchain-${{ runner.os }}-${{ hashFiles('firefox/python/mozboot/mozboot/android.py', 'firefox/python/mozboot/mozboot/android-packages.txt') }}
+          key: android-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('firefox/python/mozboot/mozboot/android.py', 'firefox/python/mozboot/mozboot/android-packages.txt') }}
           restore-keys: |
-            android-toolchain-${{ runner.os }}-
+            android-toolchain-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Restore Gradle cache
         uses: actions/cache@v6
@@ -162,9 +196,9 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('firefox/gradle/libs.versions.toml', 'firefox/gradle/wrapper/gradle-wrapper.properties', 'firefox/mobile/android/fenix/.buildconfig.yml') }}
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('firefox/gradle/libs.versions.toml', 'firefox/gradle/wrapper/gradle-wrapper.properties', 'firefox/mobile/android/fenix/.buildconfig.yml') }}
           restore-keys: |
-            gradle-${{ runner.os }}-
+            gradle-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Bootstrap build environment
         working-directory: ${{ env.SOURCE_DIR }}
