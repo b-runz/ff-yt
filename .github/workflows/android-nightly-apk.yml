@@ -121,9 +121,16 @@ jobs:
         if: ${{ runner.environment == 'github-hosted' }}
         uses: easimon/maximize-build-space@v10
         with:
-          # Leave ~20GB on the root filesystem for the ~/.mozbuild and
-          # ~/.gradle caches restored further down; everything else goes
-          # into the workspace volume.
+          # Keep the LVM loop images sparse: the default mkfs (-Enodiscard)
+          # writes metadata across the whole volume and physically fills the
+          # root filesystem up front, leaving $HOME (root) with ~100MB and
+          # nowhere for the SDK/gradle caches to land (observed live).
+          # Overprovisioning makes host storage follow actual workspace use;
+          # worst case here is ~53GB image + ~20GB $HOME caches + ~45GB
+          # workspace on a 145GB pool disk.
+          overprovision-lvm: 'true'
+          # Leave ~20GB nominal headroom on the root filesystem for the
+          # ~/.mozbuild and ~/.gradle caches restored further down.
           root-reserve-mb: 20480
           remove-dotnet: 'true'
           remove-haskell: 'true'
