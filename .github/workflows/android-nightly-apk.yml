@@ -59,10 +59,10 @@ on:
         type: boolean
         default: false
       expected_package_id:
-        description: Package id the produced APK must carry
+        description: Package id the produced APK must carry (also applied to the nightly build)
         required: false
         type: string
-        default: org.mozilla.fenix
+        default: org.mozilla.fenix.brj
       retention_days:
         description: Days to keep the uploaded APK
         required: false
@@ -121,7 +121,7 @@ jobs:
             echo "arm64_only=${IN_ARM64_ONLY:-true}"
             echo "disable_optimization=${IN_DISABLE_OPTIMIZATION:-true}"
             echo "official=${IN_OFFICIAL:-false}"
-            echo "expected_package_id=${IN_EXPECTED_PACKAGE_ID:-org.mozilla.fenix}"
+            echo "expected_package_id=${IN_EXPECTED_PACKAGE_ID:-org.mozilla.fenix.brj}"
             echo "retention_days=${IN_RETENTION_DAYS:-30}"
           } >> "$GITHUB_OUTPUT"
 
@@ -360,20 +360,56 @@ jobs:
           restore-keys: |
             gradle-bc-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Restrict ABI splits to arm64-v8a
-        if: steps.opts.outputs.arm64_only == 'true'
+      - name: Apply package id and ABI split
         working-directory: ${{ env.SOURCE_DIR }}
+        env:
+          ARM64_ONLY: ${{ steps.opts.outputs.arm64_only }}
+          EXPECTED_PACKAGE_ID: ${{ steps.opts.outputs.expected_package_id }}
         run: |
           python3 - <<'PY'
+          import os
           import pathlib
 
           build_gradle = pathlib.Path("mobile/android/fenix/app/build.gradle")
           text = build_gradle.read_text()
-          old = 'include "armeabi-v7a", "arm64-v8a", "x86_64"'
-          new = 'include "arm64-v8a"'
-          if text.count(old) != 1:
-              raise SystemExit(f"expected exactly one {old!r} in {build_gradle}")
-          build_gradle.write_text(text.replace(old, new))
+          original = text
+
+          if os.environ.get("ARM64_ONLY") == "true":
+              old = 'include "armeabi-v7a", "arm64-v8a", "x86_64"'
+              new = 'include "arm64-v8a"'
+              if text.count(old) != 1:
+                  raise SystemExit(f"expected exactly one {old!r} in {build_gradle}")
+              text = text.replace(old, new)
+
+          pkg = os.environ["EXPECTED_PACKAGE_ID"].strip()
+          if not pkg:
+              raise SystemExit("expected_package_id must not be empty")
+
+          # Nightly is applicationId "org.mozilla" + applicationIdSuffix ".fenix".
+          # Rewrite the nightly suffix (and, if needed, the base applicationId)
+          # so the final package id matches EXPECTED_PACKAGE_ID exactly.
+          base_old = '        applicationId "org.mozilla"'
+          suffix_old = '            applicationIdSuffix ".fenix"'
+          if base_old not in text or suffix_old not in text:
+              raise SystemExit("could not locate applicationId/applicationIdSuffix to rewrite")
+
+          if pkg.startswith("org.mozilla."):
+              new_suffix = pkg.removeprefix("org.mozilla")
+              if not new_suffix.startswith("."):
+                  new_suffix = "." + new_suffix
+              text = text.replace(suffix_old, f'            applicationIdSuffix "{new_suffix}"', 1)
+          else:
+              # Non-mozilla package id: set base to the full id and clear suffix.
+              text = text.replace(base_old, f'        applicationId "{pkg}"', 1)
+              text = text.replace(suffix_old, '            applicationIdSuffix ""', 1)
+
+          if text != original:
+              build_gradle.write_text(text)
+
+          # Confirm the resulting package ids look right.
+          for line in text.splitlines():
+              if "applicationId" in line or "applicationIdSuffix" in line:
+                  print(line.strip())
           PY
           git --no-pager diff -- mobile/android/fenix/app/build.gradle
 
