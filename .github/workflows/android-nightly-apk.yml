@@ -205,21 +205,24 @@ jobs:
           fi
           mkdir -p "$dst"
           cp -a "$src"/. "$dst"/ || true
-          # Emulator and system images are never used by this build.
-          rm -rf "$dst/emulator" "$dst/system-images"
-          # mozboot insists on cmdline-tools/<version>/bin/android; derive the
-          # version it expects from the cloned tree rather than hard-coding it.
+          # System images are never used by this build; the emulator is kept,
+          # since android-packages.txt asks sdkmanager for it.
+          rm -rf "$dst/system-images"
+          # mozboot insists on cmdline-tools/<version>/bin/android and, when
+          # missing, downloads and renames its own payload into that exact
+          # slot. Derive the version it expects from the cloned tree, and only
+          # place a link there if the binary genuinely exists -- a stray link
+          # makes mozboot's download-and-rename crash (observed live).
           ver=$(sed -nE 's/^CMDLINE_TOOLS_VERSION_STRING = "([^"]+)".*/\1/p' \
                 python/mozboot/mozboot/android.py 2>/dev/null) || true
           ver="${ver:-24.0}"
           ct="$dst/cmdline-tools"
-          if [ -d "$ct/latest/bin" ] && [ ! -e "$ct/$ver" ]; then
+          if [ -f "$ct/latest/bin/android" ] && [ -x "$ct/latest/bin/android" ] && [ ! -e "$ct/$ver" ]; then
             ln -sfn latest "$ct/$ver"
-          fi
-          if [ -x "$ct/$ver/bin/android" ]; then
             echo "seeded SDK from image; mozboot will reuse cmdline-tools/$ver"
           else
-            echo "::notice::image SDK lacks a usable 'android' CLI ($ct/$ver/bin/android); mozboot will fetch its own"
+            rm -rf "$ct/$ver"
+            echo "::notice::image SDK has no reusable cmdline-tools/$ver/bin/android; mozboot will fetch its own"
           fi
 
       - name: Bootstrap build environment
