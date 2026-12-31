@@ -83,22 +83,29 @@ jobs:
       - name: Resolve options
         id: opts
         env:
-          EVENT_PATH: ${{ github.event_path }}
+          # The inputs context applies each input's declared default when the
+          # dispatcher left it untouched, and is empty on scheduled runs --
+          # where every value below falls back via ${VAR:-default}. Booleans
+          # arrive as the strings "true"/"false", so :- only fires on truly
+          # empty values and an explicit false is never mistaken for unset.
+          # Deliberately avoids github.event_path/jq: the event file was
+          # observed empty in production, blanking every option silently.
+          IN_REPOSITORY: ${{ inputs.repository }}
+          IN_REF: ${{ inputs.ref }}
+          IN_ARM64_ONLY: ${{ inputs.arm64_only }}
+          IN_DISABLE_OPTIMIZATION: ${{ inputs.disable_optimization }}
+          IN_OFFICIAL: ${{ inputs.official }}
+          IN_EXPECTED_PACKAGE_ID: ${{ inputs.expected_package_id }}
+          IN_RETENTION_DAYS: ${{ inputs.retention_days }}
         run: |
-          # Scheduled runs carry no inputs, so fall back to the documented
-          # defaults for each knob. Explicit false must not read as unset.
-          input() {
-            jq -r --arg name "$1" --arg fallback "$2" \
-              '((.inputs // {})[$name] | if . == null or . == "" then $fallback else . end) | tostring' \
-              "$EVENT_PATH"
-          }
           {
-            echo "repository=$(input repository https://github.com/mozilla-firefox/firefox.git)"
-            echo "arm64_only=$(input arm64_only true)"
-            echo "disable_optimization=$(input disable_optimization false)"
-            echo "official=$(input official false)"
-            echo "expected_package_id=$(input expected_package_id org.mozilla.fenix)"
-            echo "retention_days=$(input retention_days 30)"
+            echo "repository=${IN_REPOSITORY:-https://github.com/mozilla-firefox/firefox.git}"
+            echo "ref=${IN_REF-}"
+            echo "arm64_only=${IN_ARM64_ONLY:-true}"
+            echo "disable_optimization=${IN_DISABLE_OPTIMIZATION:-false}"
+            echo "official=${IN_OFFICIAL:-false}"
+            echo "expected_package_id=${IN_EXPECTED_PACKAGE_ID:-org.mozilla.fenix}"
+            echo "retention_days=${IN_RETENTION_DAYS:-30}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Check out this repo's configs
