@@ -108,15 +108,16 @@ jobs:
             echo "retention_days=${IN_RETENTION_DAYS:-30}"
           } >> "$GITHUB_OUTPUT"
 
-      # Pools all leftover root-disk space plus the /mnt temp disk into one
-      # LVM volume mounted at the workspace -- where the source tree, the
-      # staged native artifacts and the gradle build tree all live -- while
-      # $HOME keeps only the SDK/toolchain caches. The runner image's Android
-      # SDK stays (remove-android: false) because the "Seed Android SDK" step
-      # copies from it. Must run before the checkout below: mounting over an
-      # already-populated workspace would hide the checked-out configs.
-      # GitHub-hosted runs only -- the step needs passwordless sudo and LVM
-      # tools, and self-hosted disks belong to whoever owns the box.
+      # Consolidates leftover root-disk space into one LVM volume mounted at
+      # the workspace -- where the source tree, the staged native artifacts
+      # and the gradle build tree all live -- and strips the runner image's
+      # preinstalled toolchains. Current images carry no separate /mnt temp
+      # disk, so this pools what is left of the root disk rather than adding
+      # capacity; every GB reclaimed here matters. Must run before the
+      # checkout below: mounting over an already-populated workspace would
+      # hide the checked-out configs. GitHub-hosted runs only -- the step
+      # needs passwordless sudo and LVM tools, and self-hosted disks belong
+      # to whoever owns the box.
       - name: Maximize build disk space
         if: ${{ runner.environment == 'github-hosted' }}
         uses: easimon/maximize-build-space@v10
@@ -136,7 +137,14 @@ jobs:
           remove-haskell: 'true'
           remove-codeql: 'true'
           remove-docker-images: 'true'
-          remove-android: 'false'
+          # The image SDK carries gigabytes of emulator system images and
+          # would sit beside the ~/.mozbuild copy -- two full SDKs on one
+          # physical disk, which killed two builds mid-gradle (runner died
+          # with the root filesystem at 100%). Deleting it makes the "Seed
+          # Android SDK" step fall through to mozboot, which fetches only
+          # the packages android-packages.txt lists -- far less in artifact
+          # mode -- and the toolchain cache keeps later runs cheap.
+          remove-android: 'true'
 
       - name: Check out this repo's configs
         uses: actions/checkout@v7
@@ -229,11 +237,12 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-
 
-      # The hosted image ships a complete Android SDK. A local copy costs
-      # seconds and avoids a large download; mozboot then adds only the
-      # packages android-packages.txt still misses. Runners without the image
-      # SDK (self-hosted, or after pool changes) fall through to the normal
-      # bootstrap download.
+      # Legacy path for runners that still ship the hosted image SDK: a local
+      # copy costs seconds and avoids a large download; mozboot then adds only
+      # the packages android-packages.txt still misses. On GitHub-hosted runs
+      # the maximize-build-space step deletes that SDK (see above), so this
+      # step reports "nothing to seed" there and bootstrap does the fetching.
+      # Self-hosted machines with an image SDK still benefit.
       - name: Seed Android SDK from runner image
         working-directory: ${{ env.SOURCE_DIR }}
         run: |
