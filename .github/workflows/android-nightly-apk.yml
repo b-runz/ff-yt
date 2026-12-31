@@ -108,6 +108,29 @@ jobs:
             echo "retention_days=${IN_RETENTION_DAYS:-30}"
           } >> "$GITHUB_OUTPUT"
 
+      # Pools all leftover root-disk space plus the /mnt temp disk into one
+      # LVM volume mounted at the workspace -- where the source tree, the
+      # staged native artifacts and the gradle build tree all live -- while
+      # $HOME keeps only the SDK/toolchain caches. The runner image's Android
+      # SDK stays (remove-android: false) because the "Seed Android SDK" step
+      # copies from it. Must run before the checkout below: mounting over an
+      # already-populated workspace would hide the checked-out configs.
+      # GitHub-hosted runs only -- the step needs passwordless sudo and LVM
+      # tools, and self-hosted disks belong to whoever owns the box.
+      - name: Maximize build disk space
+        if: ${{ runner.environment == 'github-hosted' }}
+        uses: easimon/maximize-build-space@v10
+        with:
+          # Leave ~20GB on the root filesystem for the ~/.mozbuild and
+          # ~/.gradle caches restored further down; everything else goes
+          # into the workspace volume.
+          root-reserve-mb: 20480
+          remove-dotnet: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+          remove-android: 'false'
+
       - name: Check out this repo's configs
         uses: actions/checkout@v7
         with:
@@ -131,10 +154,19 @@ jobs:
             echo "::error::host is missing:$missing -- install them or unset ANDROID_RUNS_ON to use GitHub-hosted runners"
             exit 1
           fi
-          avail_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc '0-9')
-          echo "disk free under \$HOME: ${avail_gb}GB"
-          if [ "${avail_gb:-0}" -lt 40 ]; then
-            echo "::error::an artifact-mode Fenix build needs roughly 40GB free; found ${avail_gb}GB"
+          # Two mounts to satisfy once the maximize step has run: the workspace
+          # volume holds source + staged artifacts + gradle tree, $HOME holds
+          # only the SDK/toolchain caches. On self-hosted (no maximize step)
+          # both often name the same filesystem, so the larger bound governs.
+          ws_gb=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
+          home_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc '0-9')
+          echo "disk free: workspace ${ws_gb}GB, \$HOME ${home_gb}GB"
+          if [ "${ws_gb:-0}" -lt 35 ]; then
+            echo "::error::the workspace needs roughly 35GB for the source tree, staged artifacts and the gradle build tree; found ${ws_gb}GB"
+            exit 1
+          fi
+          if [ "${home_gb:-0}" -lt 15 ]; then
+            echo "::error::\$HOME needs roughly 15GB for the SDK and toolchain caches; found ${home_gb}GB"
             exit 1
           fi
 
@@ -148,11 +180,12 @@ jobs:
           git clone --depth 500 --branch main --single-branch "$repo" "$SOURCE_DIR"
           git -C "$SOURCE_DIR" log --oneline -1
 
-      # Only meaningful on GitHub-hosted runners, whose pre-installed toolchains
-      # are far more than this build needs and crowd a tight disk. Deliberately
-      # keeps /usr/local/lib/android: the "Seed Android SDK" step below copies
-      # from it instead of re-downloading. Skipped silently on self-hosted
-      # machines (no passwordless sudo, and nothing preinstalled to remove).
+      # On GitHub-hosted runs the maximize-build-space step above has already
+      # done the equivalent, so this is a no-op there; it still reclaims space
+      # on self-hosted machines that have the same preinstalled toolchains.
+      # Deliberately keeps /usr/local/lib/android: the "Seed Android SDK" step
+      # below copies from it instead of re-downloading. Skipped silently where
+      # there is no passwordless sudo.
       - name: Reclaim disk space
         run: |
           if sudo -n true 2>/dev/null; then
