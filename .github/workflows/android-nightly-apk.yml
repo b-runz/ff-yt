@@ -308,7 +308,18 @@ jobs:
       # Checkpoint 2: prebuilt native code staged by artifact-mode mach build.
       - name: Fetch and stage prebuilt native code
         working-directory: ${{ env.SOURCE_DIR }}
-        run: ./mach build
+        env:
+          STAGED_CACHE_HIT: ${{ steps.staged-cache.outputs.cache-hit }}
+          STAGED_CACHE_MATCHED: ${{ steps.staged-cache.outputs.cache-matched-key }}
+        run: |
+          # A prefix-matched staged cache can be from a different source revision;
+          # Firefox's CLOBBER check will then abort (AUTOCLOBBER is off). Drop the
+          # mismatched objdir and let mach stage cleanly for this revision.
+          if [ "${STAGED_CACHE_HIT}" != "true" ] && [ -n "${STAGED_CACHE_MATCHED:-}" ] && [ -d "$SOURCE_DIR/obj-android-nightly" ]; then
+            echo "Staged cache was a prefix restore (${STAGED_CACHE_MATCHED}); clearing objdir to avoid CLOBBER mismatch"
+            rm -rf "$SOURCE_DIR/obj-android-nightly"
+          fi
+          ./mach build
 
       - name: Save staged-artifact checkpoint
         if: steps.staged-cache.outputs.cache-hit != 'true'
