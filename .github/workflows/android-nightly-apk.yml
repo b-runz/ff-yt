@@ -149,9 +149,10 @@ jobs:
           git -C "$SOURCE_DIR" log --oneline -1
 
       # Only meaningful on GitHub-hosted runners, whose pre-installed toolchains
-      # are far more than this build needs and crowd a tight disk. Skipped
-      # silently on self-hosted machines (no passwordless sudo, and nothing
-      # preinstalled to remove).
+      # are far more than this build needs and crowd a tight disk. Deliberately
+      # keeps /usr/local/lib/android: the "Seed Android SDK" step below copies
+      # from it instead of re-downloading. Skipped silently on self-hosted
+      # machines (no passwordless sudo, and nothing preinstalled to remove).
       - name: Reclaim disk space
         run: |
           if sudo -n true 2>/dev/null; then
@@ -159,7 +160,6 @@ jobs:
               /usr/share/dotnet \
               /usr/local/.ghcup \
               /usr/local/swift \
-              /usr/local/lib/android \
               /opt/az \
               /usr/local/share/powershell || true
           fi
@@ -189,6 +189,39 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-
 
+      # The hosted image ships a complete Android SDK. A local copy costs
+      # seconds and avoids a large download; mozboot then adds only the
+      # packages android-packages.txt still misses. Runners without the image
+      # SDK (self-hosted, or after pool changes) fall through to the normal
+      # bootstrap download.
+      - name: Seed Android SDK from runner image
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: |
+          dst="$HOME/.mozbuild/android-sdk-linux"
+          src=/usr/local/lib/android/sdk
+          if [ -e "$dst/platform-tools" ] || [ ! -d "$src" ]; then
+            echo "nothing to seed (SDK already present, or no image SDK on this runner)"
+            exit 0
+          fi
+          mkdir -p "$dst"
+          cp -a "$src"/. "$dst"/ || true
+          # Emulator and system images are never used by this build.
+          rm -rf "$dst/emulator" "$dst/system-images"
+          # mozboot insists on cmdline-tools/<version>/bin/android; derive the
+          # version it expects from the cloned tree rather than hard-coding it.
+          ver=$(sed -nE 's/^CMDLINE_TOOLS_VERSION_STRING = "([^"]+)".*/\1/p' \
+                python/mozboot/mozboot/android.py 2>/dev/null) || true
+          ver="${ver:-24.0}"
+          ct="$dst/cmdline-tools"
+          if [ -d "$ct/latest/bin" ] && [ ! -e "$ct/$ver" ]; then
+            ln -sfn latest "$ct/$ver"
+          fi
+          if [ -x "$ct/$ver/bin/android" ]; then
+            echo "seeded SDK from image; mozboot will reuse cmdline-tools/$ver"
+          else
+            echo "::notice::image SDK lacks a usable 'android' CLI ($ct/$ver/bin/android); mozboot will fetch its own"
+          fi
+
       - name: Bootstrap build environment
         working-directory: ${{ env.SOURCE_DIR }}
         # Installs the JDK, the Android SDK (no NDK in artifact mode), bundletool
@@ -202,6 +235,23 @@ jobs:
       # here runs an emulator, so hand that space back before gradle needs it.
       - name: Drop unused emulator image
         run: rm -rf "$HOME/.mozbuild/android-device"
+
+      # The staged prebuilt native code is keyed to the exact source commit:
+      # identical only on retries/re-runs of the same commit, which is exactly
+      # when a cancelled or failed build otherwise pays the full download again.
+      # obj-android-nightly/gradle stays out (that is gradle's own build tree,
+      # covered incrementally by ~/.gradle caches).
+      - name: Record source revision
+        id: srcrev
+        run: echo "sha=$(git -C "$SOURCE_DIR" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore staged-artifact cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ env.SOURCE_DIR }}/obj-android-nightly
+            !${{ env.SOURCE_DIR }}/obj-android-nightly/gradle
+          key: staged-artifacts-${{ runner.os }}-${{ runner.arch }}-${{ steps.srcrev.outputs.sha }}-${{ hashFiles('configs/mozconfig.android-nightly-artifact') }}
 
       - name: Fetch and stage prebuilt native code
         working-directory: ${{ env.SOURCE_DIR }}
