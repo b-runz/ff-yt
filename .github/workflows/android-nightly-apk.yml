@@ -20,6 +20,20 @@ name: Android Nightly APK
 # itself -- so any sufficiently roomy Linux box works; the preflight step below
 # checks exactly that. Cache keys include runner.arch so ARM and x64 runs never
 # share JDK/SDK/gradle caches.
+#
+# Why no LVM / maximize-build-space: current hosted images have a single 145GB
+# root disk (/mnt lives on /). Pooling "/" and "/mnt" into an LVM volume backed by
+# loop files on that same filesystem double-books the physical disk and either
+# fills / to 100% (starving ~/.mozbuild, ~/.gradle, /tmp and the runner's own
+# logs) or leaves the workspace LV pretending to have space the disk doesn't.
+# Instead we prune preinstalled toolchains directly on / and keep everything on
+# one filesystem with >90GB of real shared headroom and 8GB of swap.
+#
+# Why explicit cache saves: actions/cache only saves in post-job hooks, which
+# never run if the runner dies mid-build -- so earlier failures left zero caches
+# behind and every retry started cold. Each expensive stage below now saves its
+# own checkpoint via actions/cache/save immediately after it completes, plus a
+# Gradle build-cache checkpoint after assemble (also on failure).
 
 on:
   workflow_dispatch:
@@ -35,10 +49,10 @@ on:
         type: boolean
         default: true
       disable_optimization:
-        description: Pass -PdisableOptimization (skip R8 shrinking/minification)
+        description: Pass -PdisableOptimization (skip R8 shrinking/minification; much faster and lighter on 16GB runners)
         required: false
         type: boolean
-        default: false
+        default: true
       official:
         description: Pass -Pofficial (sets BuildConfig MOZILLA_OFFICIAL=true)
         required: false
@@ -72,6 +86,13 @@ env:
   # skip AVD/emulator-image setup, which we never use here.
   ANDROID_AVD_PATH: ${{ github.workspace }}/.no-avd
   DEBIAN_FRONTEND: noninteractive
+  # Default gradle.properties asks for -Xmx7g -XX:MaxMetaspaceSize=6g and runs
+  # 4 parallel workers on a 16GB host, which OOMs or swap-livelocks the runner
+  # (reported by GitHub as "lost communication with the server"). Cap Gradle at
+  # 4g heap, run Kotlin in-process (one JVM instead of separate multi-GB daemons)
+  # and cap workers at 2.
+  MOZ_GRADLE_MAX_HEAP: "4g"
+  GRADLE_FLAGS: --max-workers=2 -Dorg.gradle.workers.max=2 --build-cache --console=plain -Pkotlin.compiler.execution.strategy=in-process -Pkotlin.daemon.jvmargs=-Xmx2g
 
 jobs:
   build:
@@ -88,10 +109,7 @@ jobs:
           # where every value below falls back via ${VAR:-default}. Booleans
           # arrive as the strings "true"/"false", so :- only fires on truly
           # empty values and an explicit false is never mistaken for unset.
-          # Deliberately avoids github.event_path/jq: the event file was
-          # observed empty in production, blanking every option silently.
           IN_REPOSITORY: ${{ inputs.repository }}
-          IN_REF: ${{ inputs.ref }}
           IN_ARM64_ONLY: ${{ inputs.arm64_only }}
           IN_DISABLE_OPTIMIZATION: ${{ inputs.disable_optimization }}
           IN_OFFICIAL: ${{ inputs.official }}
@@ -100,51 +118,12 @@ jobs:
         run: |
           {
             echo "repository=${IN_REPOSITORY:-https://github.com/mozilla-firefox/firefox.git}"
-            echo "ref=${IN_REF-}"
             echo "arm64_only=${IN_ARM64_ONLY:-true}"
-            echo "disable_optimization=${IN_DISABLE_OPTIMIZATION:-false}"
+            echo "disable_optimization=${IN_DISABLE_OPTIMIZATION:-true}"
             echo "official=${IN_OFFICIAL:-false}"
             echo "expected_package_id=${IN_EXPECTED_PACKAGE_ID:-org.mozilla.fenix}"
             echo "retention_days=${IN_RETENTION_DAYS:-30}"
           } >> "$GITHUB_OUTPUT"
-
-      # Consolidates leftover root-disk space into one LVM volume mounted at
-      # the workspace -- where the source tree, the staged native artifacts
-      # and the gradle build tree all live -- and strips the runner image's
-      # preinstalled toolchains. Current images carry no separate /mnt temp
-      # disk, so this pools what is left of the root disk rather than adding
-      # capacity; every GB reclaimed here matters. Must run before the
-      # checkout below: mounting over an already-populated workspace would
-      # hide the checked-out configs. GitHub-hosted runs only -- the step
-      # needs passwordless sudo and LVM tools, and self-hosted disks belong
-      # to whoever owns the box.
-      - name: Maximize build disk space
-        if: ${{ runner.environment == 'github-hosted' }}
-        uses: easimon/maximize-build-space@v10
-        with:
-          # Keep the LVM loop images sparse: the default mkfs (-Enodiscard)
-          # writes metadata across the whole volume and physically fills the
-          # root filesystem up front, leaving $HOME (root) with ~100MB and
-          # nowhere for the SDK/gradle caches to land (observed live).
-          # Overprovisioning makes host storage follow actual workspace use;
-          # worst case here is ~53GB image + ~20GB $HOME caches + ~45GB
-          # workspace on a 145GB pool disk.
-          overprovision-lvm: 'true'
-          # Leave ~20GB nominal headroom on the root filesystem for the
-          # ~/.mozbuild and ~/.gradle caches restored further down.
-          root-reserve-mb: 20480
-          remove-dotnet: 'true'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
-          # The image SDK carries gigabytes of emulator system images and
-          # would sit beside the ~/.mozbuild copy -- two full SDKs on one
-          # physical disk, which killed two builds mid-gradle (runner died
-          # with the root filesystem at 100%). Deleting it makes the "Seed
-          # Android SDK" step fall through to mozboot, which fetches only
-          # the packages android-packages.txt lists -- far less in artifact
-          # mode -- and the toolchain cache keeps later runs cheap.
-          remove-android: 'true'
 
       - name: Check out this repo's configs
         uses: actions/checkout@v7
@@ -156,9 +135,6 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      # Preflight for self-hosted runners: the build only needs these basic
-      # tools plus lots of disk. Fail early with a clear message instead of
-      # hanging or dying mid-build. Harmless (no-op) on GitHub-hosted runners.
       - name: Check host tools and disk
         run: |
           missing=""
@@ -169,21 +145,8 @@ jobs:
             echo "::error::host is missing:$missing -- install them or unset ANDROID_RUNS_ON to use GitHub-hosted runners"
             exit 1
           fi
-          # Two mounts to satisfy once the maximize step has run: the workspace
-          # volume holds source + staged artifacts + gradle tree, $HOME holds
-          # only the SDK/toolchain caches. On self-hosted (no maximize step)
-          # both often name the same filesystem, so the larger bound governs.
-          ws_gb=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
-          home_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc '0-9')
-          echo "disk free: workspace ${ws_gb}GB, \$HOME ${home_gb}GB"
-          if [ "${ws_gb:-0}" -lt 35 ]; then
-            echo "::error::the workspace needs roughly 35GB for the source tree, staged artifacts and the gradle build tree; found ${ws_gb}GB"
-            exit 1
-          fi
-          if [ "${home_gb:-0}" -lt 15 ]; then
-            echo "::error::\$HOME needs roughly 15GB for the SDK and toolchain caches; found ${home_gb}GB"
-            exit 1
-          fi
+          df -h / "$GITHUB_WORKSPACE"
+          free -h || true
 
       # Artifact mode walks back through history looking for a commit with
       # published native-code artifacts, so the clone needs real depth.
@@ -195,26 +158,55 @@ jobs:
           git clone --depth 500 --branch main --single-branch "$repo" "$SOURCE_DIR"
           git -C "$SOURCE_DIR" log --oneline -1
 
-      # On GitHub-hosted runs the maximize-build-space step above has already
-      # done the equivalent, so this is a no-op there; it still reclaims space
-      # on self-hosted machines that have the same preinstalled toolchains.
-      # Deliberately keeps /usr/local/lib/android: the "Seed Android SDK" step
-      # below copies from it instead of re-downloading. Skipped silently where
-      # there is no passwordless sudo.
-      - name: Reclaim disk space
+      # Everything -- workspace, ~/.mozbuild, ~/.gradle, /tmp -- sits on the one
+      # root filesystem. Drop the preinstalled toolchains this build never uses
+      # (mozboot installs its own JDK/SDK under ~/.mozbuild) and grow swap from
+      # 3GB to 8GB so memory spikes can't livelock the runner. Keeps /usr and
+      # /opt/hostedtoolcache essentials (incl. Python from setup-python) intact.
+      - name: Reclaim disk space and enlarge swap
         run: |
           if sudo -n true 2>/dev/null; then
             sudo rm -rf \
+              /usr/local/lib/android \
               /usr/share/dotnet \
               /usr/local/.ghcup \
+              /opt/ghc \
               /usr/local/swift \
               /opt/az \
+              /opt/hostedtoolcache/CodeQL \
               /usr/local/share/powershell || true
+            if command -v docker >/dev/null 2>&1; then
+              sudo docker image prune --all --force || true
+            fi
+            sudo apt-get clean || true
+            # Replace the runner's small root swapfile with an 8GB one on /.
+            sudo swapoff -a || true
+            sudo rm -f /swapfile /mnt/swapfile
+            if ! sudo fallocate -l 8G /swapfile 2>/dev/null; then
+              sudo dd if=/dev/zero of=/swapfile bs=1M count=8192 status=none
+            fi
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile || true
           fi
-          df -h "$HOME"
+          df -h /
+          free -h || true
+          avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "root filesystem free: ${avail_gb}GB"
+          min_gb=50
+          if [ "${{ runner.environment }}" = "github-hosted" ]; then
+            min_gb=80
+          fi
+          if [ "${avail_gb:-0}" -lt "$min_gb" ]; then
+            echo "::error::need at least ${min_gb}GB free on / for the source tree, staged native code, SDK and gradle build tree; found ${avail_gb}GB"
+            exit 1
+          fi
 
+      # Checkpoint 1: JDK, SDK, bundletool and toolchains. Saved immediately
+      # after bootstrap so a later assemble failure/crash never loses it.
       - name: Restore toolchain cache
-        uses: actions/cache@v6
+        id: tc-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.mozbuild/jdk
@@ -223,26 +215,15 @@ jobs:
             ~/.mozbuild/toolchains
             ~/.mozbuild/android-sdk-linux/**
             !~/.mozbuild/android-sdk-linux/system-images
+            !~/.mozbuild/android-sdk-linux/emulator
           key: android-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('firefox/python/mozboot/mozboot/android.py', 'firefox/python/mozboot/mozboot/android-packages.txt') }}
           restore-keys: |
             android-toolchain-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Restore Gradle cache
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('firefox/gradle/libs.versions.toml', 'firefox/gradle/wrapper/gradle-wrapper.properties', 'firefox/mobile/android/fenix/.buildconfig.yml') }}
-          restore-keys: |
-            gradle-${{ runner.os }}-${{ runner.arch }}-
-
-      # Legacy path for runners that still ship the hosted image SDK: a local
-      # copy costs seconds and avoids a large download; mozboot then adds only
-      # the packages android-packages.txt still misses. On GitHub-hosted runs
-      # the maximize-build-space step deletes that SDK (see above), so this
-      # step reports "nothing to seed" there and bootstrap does the fetching.
-      # Self-hosted machines with an image SDK still benefit.
+      # Legacy path for self-hosted runners that still ship the hosted image
+      # SDK: a local copy costs seconds and avoids a large download. On
+      # GitHub-hosted runs Reclaim disk space deletes that SDK (see above), so
+      # this reports "nothing to seed" there and bootstrap does the fetching.
       - name: Seed Android SDK from runner image
         working-directory: ${{ env.SOURCE_DIR }}
         run: |
@@ -286,28 +267,98 @@ jobs:
       # bootstrap fetches the emulator image artifact unconditionally; nothing
       # here runs an emulator, so hand that space back before gradle needs it.
       - name: Drop unused emulator image
-        run: rm -rf "$HOME/.mozbuild/android-device"
+        run: |
+          rm -rf "$HOME/.mozbuild/android-device"
+          rm -rf "$HOME/.mozbuild/android-sdk-linux/system-images"
+          df -h /
 
-      # The staged prebuilt native code is keyed to the exact source commit:
-      # identical only on retries/re-runs of the same commit, which is exactly
-      # when a cancelled or failed build otherwise pays the full download again.
-      # obj-android-nightly/gradle stays out (that is gradle's own build tree,
-      # covered incrementally by ~/.gradle caches).
+      - name: Save toolchain checkpoint
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.mozbuild/jdk
+            ~/.mozbuild/bundletool.jar
+            ~/.mozbuild/package-frontend
+            ~/.mozbuild/toolchains
+            ~/.mozbuild/android-sdk-linux/**
+            !~/.mozbuild/android-sdk-linux/system-images
+            !~/.mozbuild/android-sdk-linux/emulator
+          key: ${{ steps.tc-cache.outputs.cache-primary-key }}
+
+      # The staged prebuilt native code is keyed primarily to the exact source
+      # commit, with a prefix fallback to a nearby commit's staged tree so
+      # ./mach build only fetches the delta. gradle/ is excluded so Gradle build
+      # intermediates never churn this cache.
       - name: Record source revision
         id: srcrev
         run: echo "sha=$(git -C "$SOURCE_DIR" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Restore staged-artifact cache
-        uses: actions/cache@v6
+        id: staged-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ${{ env.SOURCE_DIR }}/obj-android-nightly
             !${{ env.SOURCE_DIR }}/obj-android-nightly/gradle
           key: staged-artifacts-${{ runner.os }}-${{ runner.arch }}-${{ steps.srcrev.outputs.sha }}-${{ hashFiles('configs/mozconfig.android-nightly-artifact') }}
+          restore-keys: |
+            staged-artifacts-${{ runner.os }}-${{ runner.arch }}-
 
+      # Checkpoint 2: prebuilt native code staged by artifact-mode mach build.
       - name: Fetch and stage prebuilt native code
         working-directory: ${{ env.SOURCE_DIR }}
         run: ./mach build
+
+      - name: Save staged-artifact checkpoint
+        if: steps.staged-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.SOURCE_DIR }}/obj-android-nightly
+            !${{ env.SOURCE_DIR }}/obj-android-nightly/gradle
+          key: ${{ steps.staged-cache.outputs.cache-primary-key }}
+
+      # Checkpoint 3: Gradle dependency jars/aars (modules-2), pre-resolved and
+      # saved before compiling so a later failure still leaves deps cached.
+      - name: Restore Gradle dependency cache
+        id: gradle-m2
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-m2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('firefox/gradle/libs.versions.toml', 'firefox/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-m2-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Resolve Gradle dependencies
+        working-directory: ${{ env.SOURCE_DIR }}
+        continue-on-error: true
+        timeout-minutes: 25
+        run: ./mach gradle :fenix:dependencies --configuration nightlyRuntimeClasspath
+
+      - name: Save Gradle dependency checkpoint
+        if: steps.gradle-m2.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-m2.outputs.cache-primary-key }}
+
+      # Incremental task-output cache across attempts and runs: with --build-cache
+      # enabled in GRADLE_FLAGS, unchanged modules compile once and come back
+      # FROM-CACHE on retries.
+      - name: Restore Gradle build-cache
+        id: gradle-bc
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.gradle/caches/build-cache-1
+          key: gradle-bc-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: |
+            gradle-bc-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Restrict ABI splits to arm64-v8a
         if: steps.opts.outputs.arm64_only == 'true'
@@ -330,10 +381,21 @@ jobs:
       # -PversionName is needed here.
       - name: Assemble nightly APK
         working-directory: ${{ env.SOURCE_DIR }}
+        timeout-minutes: 80
         env:
           DISABLE_OPTIMIZATION: ${{ steps.opts.outputs.disable_optimization }}
           OFFICIAL: ${{ steps.opts.outputs.official }}
         run: |
+          set -e
+          (
+            while true; do
+              echo "[monitor] $(date -u +%H:%M:%S) $(free -m | awk '/^Mem:/ {printf "mem_used=%dMB ", $3} /^Swap:/ {printf "swap_used=%dMB ", $3}')root_free=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')G"
+              sleep 60
+            done
+          ) &
+          mon_pid=$!
+          trap 'kill "$mon_pid" 2>/dev/null || true' EXIT
+
           # An explicit if rather than `[ ... ] && arr+=(...)`: the latter exits
           # non-zero when the test fails, which aborts the step under bash -e.
           args=(fenix:assembleNightly)
@@ -344,6 +406,14 @@ jobs:
             args+=(-Pofficial)
           fi
           ./mach gradle "${args[@]}"
+
+      - name: Save Gradle build-cache checkpoint
+        if: ${{ always() && !cancelled() }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches/build-cache-1
+          key: gradle-bc-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Locate and inspect APK
         id: apk
@@ -412,6 +482,7 @@ jobs:
             echo
             echo "- package id: \`${{ steps.opts.outputs.expected_package_id }}\`"
             echo "- ABI: \`arm64-v8a\`"
+            echo "- optimization disabled: \`${{ steps.opts.outputs.disable_optimization }}\`"
             echo "- source: \`$(git -C "$SOURCE_DIR" rev-parse HEAD)\`"
             echo "- gecko version: \`$(cat "$SOURCE_DIR/mobile/android/version.txt")\`"
             echo "- size: $(du -h "$APK" | cut -f1)"
