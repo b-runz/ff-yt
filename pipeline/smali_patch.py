@@ -49,7 +49,9 @@ class PatchError(RuntimeError):
 # --------------------------------------------------------------------------
 
 def _is_instr(s: str) -> bool:
-    return bool(s) and not s.startswith(".") and not s.startswith("#")
+    # NB: labels (":foo") must be excluded -- otherwise they classify as
+    # instructions and insertion-point searches can land inside .try regions.
+    return bool(s) and not s.startswith(".") and not s.startswith("#") and not s.startswith(":")
 
 
 def _is_label(s: str) -> bool:
@@ -456,15 +458,14 @@ def _free_labels(m: Method, wanted):
 # --------------------------------------------------------------------------
 # debug instrumentation (--debug-logs)
 #
-# All breadcrumbs reuse two registers that are dead from the gate onward
-# (the fullScreen bool and the enum-sget destination). Liveness is verified
-# by scanning before any debug code is emitted; if the method shape drifts,
-# debug instrumentation is skipped (the core patch is unaffected).
+# All breadcrumbs use two DEDICATED registers appended to the local register
+# file (never touched by the original code), so they cannot introduce
+# register-type conflicts at branch merges. The dex register file holds at
+# most 16 registers; if .locals + 7 (core) + 2 (debug) + 1 (this) > 16 the
+# debug build fails loudly (the release patch is unaffected).
 # --------------------------------------------------------------------------
 
 _DEBUG_TAG = "PipYt"
-_WRITE_FIRST = ("const", "move", "new-instance", "iget", "iput", "aput",
-                "sput", "sget", "check-cast")
 
 
 def _dbg_const(dA, dB, msg):
@@ -501,27 +502,7 @@ def _dbg_sb(dA, dB, parts):
     return "".join(out)
 
 
-def _no_uninit_reads(m, from_i, to_i, regs):
-    """Linear scan of [from_i, to_i): True if none of `regs` is READ before a
-    write re-initializes it (our debug code clobbers them at `from_i`, so
-    they count as garbage until the first write)."""
-    written = {r: False for r in regs}
-    for i, t in m.instrs():
-        if i < from_i or i >= to_i:
-            continue
-        regs_found = re.findall(r"\b[vp]\d+\b", t)
-        if not regs_found:
-            continue
-        if t.startswith(_WRITE_FIRST):
-            if regs_found[0] in written:
-                written[regs_found[0]] = True
-            reads = regs_found[1:]
-        else:
-            reads = regs_found
-        for r in reads:
-            if r in written and not written[r]:
-                return False
-    return True
+
 
 
 def rewrite_method(m: Method, cap: Captures, url_field: str, paused_field: str,
@@ -539,8 +520,18 @@ def rewrite_method(m: Method, cap: Captures, url_field: str, paused_field: str,
         raise PatchError(f"internal: explicit register v{max_v} >= .locals {n}")
     # dex register file is capped at 16 registers (locals + params). params here
     # are just `this` (p0), so locals may grow to 15.
-    need = 7
+    debug_ok = debug_logs
+    debug_skip_reason = None
+    if debug_logs and cap.hsf_iget_i is None:
+        debug_ok = False
+        debug_skip_reason = "hasSystemFeature iget not attributable to the gate register"
+    need = 7 + (2 if debug_ok else 0)
     if n + need + 1 > 16:
+        if debug_ok:
+            raise PatchError(
+                f"register budget exhausted for --debug-logs: .locals {n} + {need} new "
+                "+ 1 param > 16; rebuild without --debug-logs or patch a leaner method"
+            )
         raise PatchError(
             f"register budget exhausted: .locals {n} + {need} new + 1 param > 16; "
             "patch a build with a leaner onHomePressed"
@@ -548,23 +539,8 @@ def rewrite_method(m: Method, cap: Captures, url_field: str, paused_field: str,
     new_regs = [f"v{n + k}" for k in range(need)]
     r_tab, r_pb, r_tmp, r_paused_c = new_regs[0:4]
     r_sdk, r_30, r_true = new_regs[4:7]
-
-    # debug breadcrumbs reuse the fullScreen bool + enum-sget destination
-    # registers (dead from the gate onward); verify liveness first.
-    dA = cap.r_fullscreen
-    dB = cap.sget_dst
-    debug_ok = debug_logs
-    debug_skip_reason = None
-    if debug_logs and cap.hsf_iget_i is None:
-        debug_ok = False
-        debug_skip_reason = "hasSystemFeature iget not attributable to the gate register"
-    if debug_logs and cap.hsf_iget_i is not None:
-        if not _no_uninit_reads(m, 0, cap.gate_i1, [dA, dB]):
-            debug_ok = False
-            debug_skip_reason = f"{dA}/{dB} read before re-init above the gate"
-        elif not _no_uninit_reads(m, cap.gate_i1 + 1, 10**9, [dA, dB]):
-            debug_ok = False
-            debug_skip_reason = f"{dA}/{dB} read after the gate without re-init"
+    # debug breadcrumbs use dedicated registers the original code never touches
+    dA, dB = (new_regs[7], new_regs[8]) if debug_ok else (None, None)
     cap.debug_ok = debug_ok
     cap.debug_skip_reason = debug_skip_reason
     cap.debug_regs = [dA, dB] if debug_ok else None

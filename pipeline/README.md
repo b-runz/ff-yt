@@ -44,9 +44,11 @@ enter PiP  iff  hasSystemFeature(PIP)  and  (
   `MediaSession.PlaybackState` before `onUserLeaveHint` fires.
 * `PictureInPictureParams.Builder` gets `setAutoEnterEnabled(true)` on
   API >= 31 (guarded by an `SDK_INT` branch).
-* `--debug-logs` adds `Log.d("PipYt", "onHomePressed: url=... playing=...")`
-  breadcrumbs in the relaxation path (off by default; fits the 16-register
-  budget).
+* `--debug-logs` adds six `Log.d("PipYt", ...)` breadcrumbs (method entry,
+  hasSystemFeature, relaxation url/playing/playback-state, eligible result,
+  gate-passed, enterPictureInPictureMode result). They use two *dedicated*
+  registers the original code never touches (total stays within the 16-register
+  dex cap); off by default.
 
 Every obfuscated type/register/label (playback enum, tab interface, session
 state, content state, fullScreen/url fields, gate registers) is re-derived
