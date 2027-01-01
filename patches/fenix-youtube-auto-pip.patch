@@ -1,0 +1,146 @@
+--- a/mobile/android/android-components/components/feature/session/src/main/java/mozilla/components/feature/session/PictureInPictureFeature.kt	2027-01-01 04:42:22.063602385 +0000
++++ b/mobile/android/android-components/components/feature/session/src/main/java/mozilla/components/feature/session/PictureInPictureFeature.kt	2027-01-01 04:42:22.063825586 +0000
+@@ -7,6 +7,8 @@
+ import android.app.Activity
+ import android.app.PictureInPictureParams
+ import android.content.pm.PackageManager
++import android.net.Uri
++import android.os.Build
+ import mozilla.components.browser.state.action.ContentAction
+ import mozilla.components.browser.state.selector.findTabOrCustomTabOrSelectedTab
+ import mozilla.components.browser.state.selector.selectedTab
+@@ -34,6 +36,19 @@
+ 
+     private val hasSystemFeature = activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+ 
++    private fun isPipEligibleHost(url: String): Boolean {
++        val host = try {
++            Uri.parse(url).host?.lowercase() ?: return false
++        } catch (_: Throwable) {
++            return false
++        }
++        return host == "youtube.com" ||
++            host == "m.youtube.com" ||
++            host == "youtube-nocookie.com" ||
++            host == "youtu.be" ||
++            host.endsWith(".youtube.com")
++    }
++
+     fun onHomePressed(): Boolean {
+         if (!hasSystemFeature) {
+             return false
+@@ -42,7 +57,8 @@
+         val session = store.state.findTabOrCustomTabOrSelectedTab(tabId)
+         val fullScreenMode = session?.content?.fullScreen == true
+         val contentIsPlaying = session?.mediaSessionState?.playbackState == MediaSession.PlaybackState.PLAYING
+-        return fullScreenMode &&
++        val youtubeInline = !fullScreenMode && isPipEligibleHost(session?.content?.url.orEmpty())
++        return (fullScreenMode || youtubeInline) &&
+             contentIsPlaying &&
+             try {
+                 enterPipModeCompat()
+@@ -63,7 +79,13 @@
+             else -> enterPipModeForO()
+         }
+ 
+-    private fun enterPipModeForO() = activity.enterPictureInPictureMode(PictureInPictureParams.Builder().build())
++    private fun enterPipModeForO(): Boolean {
++        val builder = PictureInPictureParams.Builder()
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            builder.setAutoEnterEnabled(true)
++        }
++        return activity.enterPictureInPictureMode(builder.build())
++    }
+ 
+     /**
+      * Should be called when the system informs you of changes to and from picture-in-picture mode.
+--- a/mobile/android/android-components/components/feature/session/src/test/java/mozilla/components/feature/session/PictureInPictureFeatureTest.kt	2027-01-01 04:42:22.063665985 +0000
++++ b/mobile/android/android-components/components/feature/session/src/test/java/mozilla/components/feature/session/PictureInPictureFeatureTest.kt	2027-01-01 04:42:22.063975867 +0000
+@@ -215,6 +215,87 @@
+ 
+     @Test
+     @Config(sdk = [Build.VERSION_CODES.O])
++    fun `on home pressed with youtube playing inline enters pip`() {
++        val controller = mock<MediaSession.Controller>()
++        val selectedSession =
++            createTab(
++                url = "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
++                mediaSessionState =
++                    MediaSessionState(
++                        playbackState = MediaSession.PlaybackState.PLAYING,
++                        controller = controller,
++                    ),
++            )
++                .copyWithFullScreen(false)
++        val store =
++            BrowserStore(
++                BrowserState(
++                    tabs = listOf(selectedSession),
++                    selectedTabId = selectedSession.id,
++                ),
++            )
++        val pictureInPictureFeature = spy(PictureInPictureFeature(store, activity, crashReporting))
++
++        doReturn(true).`when`(pictureInPictureFeature).enterPipModeCompat()
++
++        assertTrue(pictureInPictureFeature.onHomePressed())
++        verify(pictureInPictureFeature).enterPipModeCompat()
++    }
++
++    @Test
++    fun `on home pressed with non-youtube playing inline does not enter pip`() {
++        val controller = mock<MediaSession.Controller>()
++        val selectedSession =
++            createTab(
++                url = "https://example.com/video",
++                mediaSessionState =
++                    MediaSessionState(
++                        playbackState = MediaSession.PlaybackState.PLAYING,
++                        controller = controller,
++                    ),
++            )
++                .copyWithFullScreen(false)
++        val store =
++            BrowserStore(
++                BrowserState(
++                    tabs = listOf(selectedSession),
++                    selectedTabId = selectedSession.id,
++                ),
++            )
++        val pictureInPictureFeature = spy(PictureInPictureFeature(store, activity, crashReporting))
++
++        assertFalse(pictureInPictureFeature.onHomePressed())
++        verify(pictureInPictureFeature, never()).enterPipModeCompat()
++    }
++
++    @Test
++    fun `on home pressed with youtube paused inline does not enter pip`() {
++        val controller = mock<MediaSession.Controller>()
++        val selectedSession =
++            createTab(
++                url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
++                mediaSessionState =
++                    MediaSessionState(
++                        playbackState = MediaSession.PlaybackState.PAUSED,
++                        controller = controller,
++                    ),
++            )
++                .copyWithFullScreen(false)
++        val store =
++            BrowserStore(
++                BrowserState(
++                    tabs = listOf(selectedSession),
++                    selectedTabId = selectedSession.id,
++                ),
++            )
++        val pictureInPictureFeature = spy(PictureInPictureFeature(store, activity, crashReporting))
++
++        assertFalse(pictureInPictureFeature.onHomePressed())
++        verify(pictureInPictureFeature, never()).enterPipModeCompat()
++    }
++
++    @Test
++    @Config(sdk = [Build.VERSION_CODES.O])
+     fun `enter pip mode compat without system feature on android o`() {
+         whenever(activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)).thenReturn(false)
+ 

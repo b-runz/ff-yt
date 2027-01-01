@@ -158,6 +158,14 @@ jobs:
           git clone --depth 500 --branch main --single-branch "$repo" "$SOURCE_DIR"
           git -C "$SOURCE_DIR" log --oneline -1
 
+      - name: Apply local patches
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: |
+          patch="$GITHUB_WORKSPACE/patches/fenix-youtube-auto-pip.patch"
+          git apply --check "$patch"
+          git apply "$patch"
+          echo "applied $patch"
+
       # Everything -- workspace, ~/.mozbuild, ~/.gradle, /tmp -- sits on the one
       # root filesystem. Drop the preinstalled toolchains this build never uses
       # (mozboot installs its own JDK/SDK under ~/.mozbuild) and grow swap from
