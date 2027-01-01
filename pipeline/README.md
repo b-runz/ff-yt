@@ -11,7 +11,7 @@ side-by-side with official builds when a distinct package id is used.
 |---|---|
 | `apk_pip_patch.py` | orchestrator: resolve → download → decode → patch → repackage → build → align → sign → verify → report |
 | `smali_patch.py` | fingerprint-based smali patch engine (primary: R8-minified, secondary: unminified AC class) + `PipYtPatch` helper class generation |
-| `axml.py` | pure-Python AXML reader/rewriter — rewrites `package`/`authorities`/`sharedUserId` in the binary manifest without recompiling resources |
+| `axml.py` | pure-Python AXML reader/rewriter — rewrites `package`, provider `authorities`, `sharedUserId`, and the app's `<permission>` declarations **and their `uses-permission`/`@permission` references** in the binary manifest without recompiling resources (class names and intent `action` strings are deliberately left alone — they must keep matching the unpatched dex/smali) |
 | `zipalign.py` | pure-Python `zipalign -p -f 4` fallback for hosts without x86_64 build-tools |
 
 Stdlib only. Native tools (apktool, zipalign, apksigner, aapt2, keytool) are
@@ -123,6 +123,17 @@ APK is cached keyed by the resolved URL.
 
 ## Caveats
 
+* **Permission names are rewritten too.** Fenix declares custom permissions
+  under its package id (e.g. androidx's
+  `org.mozilla.fenix.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`). If a
+  side-by-side build re-declared them under the official id, install fails
+  with `INSTALL_FAILED_DUPLICATE_PERMISSION` against the installed official
+  app. The rewriter moves declarations *and* references to the new id in
+  lockstep; unknown extra references fail the run loudly.
+* Intent `action` strings (`org.mozilla.fenix.ACTION_PRINT`, …) are **not**
+  rewritten — they are also compiled into smali, and rewriting only one side
+  would break the QA/messaging tooling they belong to. Both apps answering
+  the same implicit actions is accepted for v1.
 * Re-signed APKs cannot update over official builds; the generated debug key
   differs per run unless a keystore is pinned (CI secret).
 * Patching official binaries: respect Mozilla's trademark/license and

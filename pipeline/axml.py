@@ -285,9 +285,43 @@ def find_attr_string_refs(data: bytes, pool: StringPool, names, ns_filter=None):
     return out
 
 
+# Attributes whose values are package-scoped identifiers we may rewrite.
+# Class names (activity/service/receiver/provider/application `name`), intent
+# `action` strings and meta-data are deliberately NOT in here: component class
+# names must keep matching the (unpatched) dex, and action strings are also
+# compiled into smali.
+_PERM_ELEMENTS = {"permission", "permission-group", "permission-tree"}
+_PERM_REF_ELEMENTS = {"uses-permission", "uses-permission-sdk-2x"}
+_PERM_ATTRS = {"permission", "readPermission", "writePermission", "permissionGroup"}
+
+# (element, attr) pairs allowed to reference a rewritten pool string.
+_ALLOWED_REFS = (
+    {("manifest", "package"),
+     ("manifest", "targetPackage"),
+     ("provider", "targetPackage"),
+     ("package", "targetPackage"),
+     ("manifest", "sharedUserId")}
+    | {(el, "authorities") for el in
+       ("provider", "activity", "activity-alias", "service", "receiver")}
+    | {(el, "name") for el in _PERM_ELEMENTS | _PERM_REF_ELEMENTS}
+    | {(el, attr) for el in ("provider", "activity", "activity-alias", "service", "receiver",
+                             "manifest", "application", "uses-permission", "uses-permission-sdk-2x")
+       for attr in _PERM_ATTRS}
+)
+
+
 def rewrite_manifest(data: bytes, new_package: str, old_package: str,
                      rewrite_authorities: bool = True) -> tuple[bytes, dict]:
-    """Rewrite package id (+ optionally authorities/sharedUserId prefixes).
+    """Rewrite package-scoped identifiers in a compiled manifest.
+
+    Rewrites (old prefix -> new prefix):
+      * manifest @package / @targetPackage (exact match only)
+      * provider @authorities, @sharedUserId
+      * <permission>/<permission-group>/<permission-tree> @name declarations
+        and every reference to them (uses-permission @name, @permission,
+        @readPermission, ...) -- otherwise a side-by-side install collides
+        with the official app's permission declarations
+        (INSTALL_FAILED_DUPLICATE_PERMISSION).
 
     Returns (new_file, report).
     """
@@ -296,45 +330,66 @@ def rewrite_manifest(data: bytes, new_package: str, old_package: str,
     if _u32(data, 0) != RES_XML_TYPE:
         raise AxmlError(f"not an AXML file: {_u32(data, 0):#x}")
 
-    refs = find_attr_string_refs(
-        data, pool, {"package", "authorities", "sharedUserId", "targetPackage"}
-    )
-    report = {"refs": [], "replacements": {}}
+    elements = [ev for ev in walk_tree(data, pool) if ev[0] == "start"]
 
-    # exact-string replacements keyed by pool index
-    replacements = {}
-    for el, an, ns, sidx, val in refs:
-        if val is None:
+    # pass 1: permissions this app *declares* under the old package id
+    declared_values = set()
+    for _kind, el, _ns, attrs in elements:
+        if el not in _PERM_ELEMENTS:
             continue
-        report["refs"].append({"element": el, "attr": an, "ns": ns, "idx": sidx, "value": val})
-        if an == "package" and val == old_package:
-            replacements[sidx] = encode_string(pool, new_package)
-        elif an == "targetPackage" and val == old_package:
-            replacements[sidx] = encode_string(pool, new_package)
-        elif an == "sharedUserId" and (val == old_package or val.startswith(old_package + ".")):
-            replacements[sidx] = encode_string(pool, new_package + val[len(old_package):])
-        elif rewrite_authorities and an == "authorities" and (
-            val == old_package or val.startswith(old_package + ".")
-        ):
-            replacements[sidx] = encode_string(pool, new_package + val[len(old_package):])
+        for a in attrs:
+            if a.name == "name" and a.ns == ANDROID_NS and a.dtype == TYPE_STRING and a.data is not None:
+                val = pool.decode(data, a.data)
+                if val and (val == old_package or val.startswith(old_package + ".")):
+                    declared_values.add(val)
 
-    # a string shared by a rewritten attr and some *other* attr would leak the
-    # change; detect and fail loudly.
-    used_by = {}
-    for el, an, ns, sidx, val in refs:
-        if sidx is None:
-            continue
-        used_by.setdefault(sidx, set()).add((el, an))
+    # pass 2: decide every replacement
+    replacements = {}   # pool index -> new raw bytes
+    refs_report = []
+    used_by = {}        # pool index -> {(element, attr)}
+    for _kind, el, _ns, attrs in elements:
+        for a in attrs:
+            if a.dtype != TYPE_STRING or a.data is None:
+                continue
+            val = pool.decode(data, a.data)
+            if val is None:
+                continue
+            used_by.setdefault(a.data, set()).add((el, a.name))
+            new_val = None
+            if a.name == "package" and val == old_package:
+                new_val = new_package
+            elif a.name == "targetPackage" and val == old_package:
+                new_val = new_package
+            elif a.name == "sharedUserId" and (val == old_package or val.startswith(old_package + ".")):
+                new_val = new_package + val[len(old_package):]
+            elif rewrite_authorities and a.name == "authorities" and (
+                val == old_package or val.startswith(old_package + ".")
+            ):
+                new_val = new_package + val[len(old_package):]
+            elif val in declared_values or (
+                a.name in _PERM_ATTRS and val.startswith(old_package + ".")
+            ):
+                # declared-permission reference (or any old-namespace permission
+                # reference): keep declaration and references in lockstep
+                new_val = new_package + val[len(old_package):]
+            if new_val is not None and new_val != val:
+                refs_report.append(
+                    {"element": el, "attr": a.name, "ns": a.ns, "idx": a.data,
+                     "value": val, "new": new_val}
+                )
+                replacements[a.data] = encode_string(pool, new_val)
+
+    # a pool string shared by a rewritten attr and some *other* attr would
+    # leak the change (e.g. a class name); fail loudly instead.
     for sidx in replacements:
-        others = used_by.get(sidx, set()) - {("manifest", "package"), ("manifest", "targetPackage"),
-                                              ("provider", "authorities"), ("manifest", "sharedUserId"),
-                                              ("activity", "authorities"), ("service", "authorities"),
-                                              ("receiver", "authorities"), ("provider", "targetPackage")}
+        others = used_by.get(sidx, set()) - _ALLOWED_REFS
         if others:
             raise AxmlError(
-                f"pool string {sidx} is referenced by unexpected attrs {others}; refusing to rewrite"
+                f"pool string {sidx} is referenced by unexpected attrs {others}; "
+                "refusing to rewrite"
             )
 
+    report = {"refs": refs_report, "declared_permissions": sorted(declared_values)}
     if not replacements:
         return data, {**report, "changed": False}
 
