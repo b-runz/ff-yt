@@ -249,6 +249,8 @@ def _discover(m: Method) -> Captures:
             f"fingerprint miss: expected 2 iget-boolean (hasSystemFeature, fullScreen), "
             f"found {len(bools)}"
         )
+    # hasSystemFeature iget: the one whose dst is the 3rd gate register
+    cap.hsf_iget_i = next((i for i, mb in bools if mb.group(1) == cap.r_hsf), None)
     fs_i, fs_m = bools[1]
     cap.content_type = fs_m.group(3)
     cap.fullscreen_field = fs_m.group(4)
@@ -451,26 +453,75 @@ def _free_labels(m: Method, wanted):
     return out
 
 
-def _debug_log_block(v_a, v_b, r_url, r_playing):
-    """Log.d("PipYt", "onHomePressed: url=... playing=...") using two registers:
-    v_a = StringBuilder (later reused for the tag), v_b = scratch."""
-    return f"""    new-instance {v_a}, Ljava/lang/StringBuilder;
-    invoke-direct {{{v_a}}}, Ljava/lang/StringBuilder;-><init>()V
-    const-string {v_b}, "onHomePressed: url="
-    invoke-virtual {{{v_a}, {v_b}}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-    move-result-object {v_a}
-    invoke-virtual {{{v_a}, {r_url}}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-    move-result-object {v_a}
-    const-string {v_b}, " playing="
-    invoke-virtual {{{v_a}, {v_b}}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-    move-result-object {v_a}
-    invoke-virtual {{{v_a}, {r_playing}}}, Ljava/lang/StringBuilder;->append(Z)Ljava/lang/StringBuilder;
-    move-result-object {v_a}
-    invoke-virtual {{{v_a}}}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
-    move-result-object {v_b}
-    const-string {v_a}, "PipYt"
-    invoke-static {{{v_a}, {v_b}}}, Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I
-"""
+# --------------------------------------------------------------------------
+# debug instrumentation (--debug-logs)
+#
+# All breadcrumbs reuse two registers that are dead from the gate onward
+# (the fullScreen bool and the enum-sget destination). Liveness is verified
+# by scanning before any debug code is emitted; if the method shape drifts,
+# debug instrumentation is skipped (the core patch is unaffected).
+# --------------------------------------------------------------------------
+
+_DEBUG_TAG = "PipYt"
+_WRITE_FIRST = ("const", "move", "new-instance", "iget", "iput", "aput",
+                "sput", "sget", "check-cast")
+
+
+def _dbg_const(dA, dB, msg):
+    return (f"    const-string {dA}, \"{_DEBUG_TAG}\"\n"
+            f"    const-string {dB}, \"{msg}\"\n"
+            f"    invoke-static {{{dA}, {dB}}}, Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I\n")
+
+
+def _dbg_sb(dA, dB, parts):
+    """StringBuilder log. parts: list of (kind, value);
+    kind in {str: literal, strreg: String register, bool: boolean register,
+    obj: any-object register via String.valueOf}."""
+    out = [f"    new-instance {dA}, Ljava/lang/StringBuilder;\n",
+           f"    invoke-direct {{{dA}}}, Ljava/lang/StringBuilder;-><init>()V\n"]
+    for kind, val in parts:
+        if kind == "str":
+            out.append(f"    const-string {dB}, \"{val}\"\n")
+            out.append(f"    invoke-virtual {{{dA}, {dB}}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n")
+        elif kind == "strreg":
+            out.append(f"    invoke-virtual {{{dA}, {val}}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n")
+        elif kind == "bool":
+            out.append(f"    invoke-virtual {{{dA}, {val}}}, Ljava/lang/StringBuilder;->append(Z)Ljava/lang/StringBuilder;\n")
+        elif kind == "obj":
+            out.append(f"    invoke-static {{{val}}}, Ljava/lang/String;->valueOf(Ljava/lang/Object;)Ljava/lang/String;\n")
+            out.append(f"    move-result-object {dB}\n")
+            out.append(f"    invoke-virtual {{{dA}, {dB}}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n")
+        else:
+            raise PatchError(f"internal: unknown debug part kind {kind!r}")
+        out.append(f"    move-result-object {dA}\n")
+    out.append(f"    invoke-virtual {{{dA}}}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;\n")
+    out.append(f"    move-result-object {dB}\n")
+    out.append(f"    const-string {dA}, \"{_DEBUG_TAG}\"\n")
+    out.append(f"    invoke-static {{{dA}, {dB}}}, Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I\n")
+    return "".join(out)
+
+
+def _no_uninit_reads(m, from_i, to_i, regs):
+    """Linear scan of [from_i, to_i): True if none of `regs` is READ before a
+    write re-initializes it (our debug code clobbers them at `from_i`, so
+    they count as garbage until the first write)."""
+    written = {r: False for r in regs}
+    for i, t in m.instrs():
+        if i < from_i or i >= to_i:
+            continue
+        regs_found = re.findall(r"\b[vp]\d+\b", t)
+        if not regs_found:
+            continue
+        if t.startswith(_WRITE_FIRST):
+            if regs_found[0] in written:
+                written[regs_found[0]] = True
+            reads = regs_found[1:]
+        else:
+            reads = regs_found
+        for r in reads:
+            if r in written and not written[r]:
+                return False
+    return True
 
 
 def rewrite_method(m: Method, cap: Captures, url_field: str, paused_field: str,
@@ -488,19 +539,37 @@ def rewrite_method(m: Method, cap: Captures, url_field: str, paused_field: str,
         raise PatchError(f"internal: explicit register v{max_v} >= .locals {n}")
     # dex register file is capped at 16 registers (locals + params). params here
     # are just `this` (p0), so locals may grow to 15.
-    need = 7 + (2 if debug_logs else 0)
+    need = 7
     if n + need + 1 > 16:
         raise PatchError(
             f"register budget exhausted: .locals {n} + {need} new + 1 param > 16; "
-            "disable --debug-logs or patch a build with a leaner onHomePressed"
+            "patch a build with a leaner onHomePressed"
         )
     new_regs = [f"v{n + k}" for k in range(need)]
     r_tab, r_pb, r_tmp, r_paused_c = new_regs[0:4]
     r_sdk, r_30, r_true = new_regs[4:7]
-    if debug_logs:
-        r_dbg_a, r_dbg_b = new_regs[7:9]
 
-    L_relax, L_hsf, L_skip = _free_labels(m, [":pip_yt_relax", ":pip_yt_hsf", ":pip_yt_skip_auto"])
+    # debug breadcrumbs reuse the fullScreen bool + enum-sget destination
+    # registers (dead from the gate onward); verify liveness first.
+    dA = cap.r_fullscreen
+    dB = cap.sget_dst
+    debug_ok = debug_logs
+    debug_skip_reason = None
+    if debug_logs and cap.hsf_iget_i is None:
+        debug_ok = False
+        debug_skip_reason = "hasSystemFeature iget not attributable to the gate register"
+    if debug_logs and cap.hsf_iget_i is not None:
+        if not _no_uninit_reads(m, 0, cap.gate_i1, [dA, dB]):
+            debug_ok = False
+            debug_skip_reason = f"{dA}/{dB} read before re-init above the gate"
+        elif not _no_uninit_reads(m, cap.gate_i1 + 1, 10**9, [dA, dB]):
+            debug_ok = False
+            debug_skip_reason = f"{dA}/{dB} read after the gate without re-init"
+    cap.debug_ok = debug_ok
+    cap.debug_skip_reason = debug_skip_reason
+    cap.debug_regs = [dA, dB] if debug_ok else None
+
+    L_relax, L_enter, L_skip = _free_labels(m, [":pip_yt_relax", ":pip_yt_enter", ":pip_yt_skip_auto"])
 
     # ---- collect edit operations (line-index based) ----
     edits = []  # (kind, idx, payload); kind in {"replace", "insert_before"}
@@ -541,28 +610,75 @@ def rewrite_method(m: Method, cap: Captures, url_field: str, paused_field: str,
     edits.append(("replace", cap.gate_i1,
                   f"    if-eqz {cap.r_fullscreen}, {L_relax}\n"))
 
-    # 5) relaxation block before the third gate if-eqz
-    dbg = ""
-    if debug_logs:
-        dbg = _debug_log_block(r_dbg_a, r_dbg_b, r_tmp, cap.r_playing_bool)
-    relax = f"""    {L_relax}
+    # 5) relaxation block before the third gate if-eqz. It must NOT sit on
+    #    the fall-through path of gate2 (fullscreen+playing), or non-YouTube
+    #    fullscreen videos would be host-checked and rejected -- a regression
+    #    versus the original gate. So gate2's success path jumps over the
+    #    block to :pip_yt_enter, and the block ends by falling into it.
+    relax = f"""    goto {L_enter}
+    {L_relax}
     if-eqz {r_tab}, {cap.L_false}
     invoke-interface {{{r_tab}}}, {cap.tab_iface}->{cap.content_getter}(){cap.content_type}
     move-result-object {r_tmp}
     if-eqz {r_tmp}, {cap.L_false}
     iget-object {r_tmp}, {r_tmp}, L{cap.content_type[1:-1]};->{url_field}:Ljava/lang/String;
 """
-    if debug_logs:
-        relax += dbg
+    if debug_ok:
+        relax += _dbg_sb(dA, dB, [("str", "onHomePressed: relax url="),
+                                  ("strreg", r_tmp), ("str", " playing="),
+                                  ("bool", cap.r_playing_bool), ("str", " pb="),
+                                  ("obj", r_pb)])
     relax += f"""    invoke-static {{{r_tmp}}}, {HELPER_CLASS}->isPipEligibleHost(Ljava/lang/String;)Z
     move-result {r_tmp}
-    if-eqz {r_tmp}, {cap.L_false}
-    if-nez {cap.r_playing_bool}, {L_hsf}
+"""
+    if debug_ok:
+        relax += _dbg_sb(dA, dB, [("str", "onHomePressed: eligible="),
+                                  ("bool", r_tmp)])
+    relax += f"""    if-eqz {r_tmp}, {cap.L_false}
+    if-nez {cap.r_playing_bool}, {L_enter}
     sget-object {r_paused_c}, L{cap.enum_type[1:-1]};->{paused_field}:L{cap.enum_type[1:-1]};
     if-ne {r_pb}, {r_paused_c}, {cap.L_false}
-    {L_hsf}
+    {L_enter}
 """
+    if debug_ok:
+        relax += _dbg_const(dA, dB, "onHomePressed: gate passed")
     edits.append(("insert_before", cap.gate_i3, relax))
+
+    # 5b) entry + hsf breadcrumbs
+    if debug_ok:
+        first_instr_i = m.instrs()[0][0]
+        edits.append(("insert_before", first_instr_i,
+                      _dbg_const(dA, dB, "onHomePressed: enter")))
+        # after the hasSystemFeature iget-boolean, before its if-eqz
+        hsf_i = cap.hsf_iget_i
+        nxt = next((i for i, k, t in m.items() if k == "instr" and i > hsf_i), None)
+        if nxt is None:
+            raise PatchError("internal: no instruction after hsf iget")
+        edits.append(("insert_before", nxt,
+                      _dbg_sb(dA, dB, [("str", "onHomePressed: hsf="),
+                                       ("bool", cap.r_hsf)])))
+
+    # 5c) enterPictureInPictureMode result breadcrumb (inside the try block)
+    if debug_ok:
+        enter_i = None
+        for i, t in m.instrs():
+            mi = RE_INVOKE.match(t)
+            if mi and mi.group(3) == "enterPictureInPictureMode":
+                enter_i = i
+                break
+        if enter_i is None:
+            raise PatchError("internal: enterPictureInPictureMode invoke not found")
+        # layout: invoke -> move-result p0 -> ...; the breadcrumb goes after
+        # the move-result (p0 holds the boolean result there)
+        mv = next((i for i, k, t in m.items() if k == "instr" and i > enter_i), None)
+        if mv is None or not m.lines[mv].strip().startswith("move-result"):
+            raise PatchError("internal: expected move-result after enterPictureInPictureMode")
+        nxt = next((i for i, k, t in m.items() if k == "instr" and i > mv), None)
+        if nxt is None:
+            raise PatchError("internal: no instruction after enterPictureInPictureMode result")
+        edits.append(("insert_before", nxt,
+                      _dbg_sb(dA, dB, [("str", "onHomePressed: enterPip="),
+                                       ("bool", "p0")])))
 
     # 6) builder: SDK_INT >= 31 guard -> setAutoEnterEnabled(true)
     guard = f"""    sget {r_sdk}, Landroid/os/Build$VERSION;->SDK_INT:I
@@ -733,5 +849,9 @@ def patch_tree(workdir: str, smali_dirs, hosts=None, debug_logs=False, dry_run=F
         f.write(helper_smali(hosts=hosts))
 
     captures["helper_class_file"] = os.path.relpath(helper_path, workdir)
-    captures["debug_logs"] = bool(debug_logs)
+    captures["debug_logs"] = bool(getattr(cap, "debug_ok", False))
+    if debug_logs and not getattr(cap, "debug_ok", False):
+        captures["debug_skipped"] = getattr(cap, "debug_skip_reason", "unknown")
+    if debug_logs:
+        captures["debug_registers"] = getattr(cap, "debug_regs", None)
     return {"patched": True, "captures": captures}
