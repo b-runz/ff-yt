@@ -1,15 +1,16 @@
 --- a/mobile/android/android-components/components/feature/session/src/main/java/mozilla/components/feature/session/PictureInPictureFeature.kt	2027-01-01 04:42:22.063602385 +0000
-+++ b/mobile/android/android-components/components/feature/session/src/main/java/mozilla/components/feature/session/PictureInPictureFeature.kt	2027-01-01 04:42:22.063825586 +0000
-@@ -7,6 +7,8 @@
++++ b/mobile/android/android-components/components/feature/session/src/main/java/mozilla/components/feature/session/PictureInPictureFeature.kt	2027-01-01 09:54:00.286487240 +0000
+@@ -7,6 +7,9 @@
  import android.app.Activity
  import android.app.PictureInPictureParams
  import android.content.pm.PackageManager
 +import android.net.Uri
 +import android.os.Build
++import android.util.Log
  import mozilla.components.browser.state.action.ContentAction
  import mozilla.components.browser.state.selector.findTabOrCustomTabOrSelectedTab
  import mozilla.components.browser.state.selector.selectedTab
-@@ -34,6 +36,19 @@
+@@ -34,6 +37,19 @@
  
      private val hasSystemFeature = activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
  
@@ -29,17 +30,23 @@
      fun onHomePressed(): Boolean {
          if (!hasSystemFeature) {
              return false
-@@ -42,7 +57,8 @@
+@@ -41,9 +57,12 @@
+ 
          val session = store.state.findTabOrCustomTabOrSelectedTab(tabId)
          val fullScreenMode = session?.content?.fullScreen == true
-         val contentIsPlaying = session?.mediaSessionState?.playbackState == MediaSession.PlaybackState.PLAYING
+-        val contentIsPlaying = session?.mediaSessionState?.playbackState == MediaSession.PlaybackState.PLAYING
 -        return fullScreenMode &&
+-            contentIsPlaying &&
++        val playbackState = session?.mediaSessionState?.playbackState
++        val contentIsPlaying = playbackState == MediaSession.PlaybackState.PLAYING
++        val contentPaused = playbackState == MediaSession.PlaybackState.PAUSED
 +        val youtubeInline = !fullScreenMode && isPipEligibleHost(session?.content?.url.orEmpty())
-+        return (fullScreenMode || youtubeInline) &&
-             contentIsPlaying &&
++        Log.d("PipYt", "onHomePressed fullScreen=$fullScreenMode playing=$contentIsPlaying paused=$contentPaused youtubeInline=$youtubeInline url=${session?.content?.url}")
++        return (fullScreenMode && contentIsPlaying || youtubeInline && (contentIsPlaying || contentPaused)) &&
              try {
                  enterPipModeCompat()
-@@ -63,7 +79,13 @@
+             } catch (e: IllegalStateException) {
+@@ -63,7 +82,13 @@
              else -> enterPipModeForO()
          }
  
@@ -55,8 +62,8 @@
      /**
       * Should be called when the system informs you of changes to and from picture-in-picture mode.
 --- a/mobile/android/android-components/components/feature/session/src/test/java/mozilla/components/feature/session/PictureInPictureFeatureTest.kt	2027-01-01 04:42:22.063665985 +0000
-+++ b/mobile/android/android-components/components/feature/session/src/test/java/mozilla/components/feature/session/PictureInPictureFeatureTest.kt	2027-01-01 04:42:22.063975867 +0000
-@@ -215,6 +215,87 @@
++++ b/mobile/android/android-components/components/feature/session/src/test/java/mozilla/components/feature/session/PictureInPictureFeatureTest.kt	2027-01-01 09:54:00.286958843 +0000
+@@ -215,6 +215,90 @@
  
      @Test
      @Config(sdk = [Build.VERSION_CODES.O])
@@ -88,14 +95,15 @@
 +    }
 +
 +    @Test
-+    fun `on home pressed with non-youtube playing inline does not enter pip`() {
++    @Config(sdk = [Build.VERSION_CODES.O])
++    fun `on home pressed with youtube paused inline enters pip`() {
 +        val controller = mock<MediaSession.Controller>()
 +        val selectedSession =
 +            createTab(
-+                url = "https://example.com/video",
++                url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
 +                mediaSessionState =
 +                    MediaSessionState(
-+                        playbackState = MediaSession.PlaybackState.PLAYING,
++                        playbackState = MediaSession.PlaybackState.PAUSED,
 +                        controller = controller,
 +                    ),
 +            )
@@ -109,19 +117,21 @@
 +            )
 +        val pictureInPictureFeature = spy(PictureInPictureFeature(store, activity, crashReporting))
 +
-+        assertFalse(pictureInPictureFeature.onHomePressed())
-+        verify(pictureInPictureFeature, never()).enterPipModeCompat()
++        doReturn(true).`when`(pictureInPictureFeature).enterPipModeCompat()
++
++        assertTrue(pictureInPictureFeature.onHomePressed())
++        verify(pictureInPictureFeature).enterPipModeCompat()
 +    }
 +
 +    @Test
-+    fun `on home pressed with youtube paused inline does not enter pip`() {
++    fun `on home pressed with non-youtube playing inline does not enter pip`() {
 +        val controller = mock<MediaSession.Controller>()
 +        val selectedSession =
 +            createTab(
-+                url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
++                url = "https://example.com/video",
 +                mediaSessionState =
 +                    MediaSessionState(
-+                        playbackState = MediaSession.PlaybackState.PAUSED,
++                        playbackState = MediaSession.PlaybackState.PLAYING,
 +                        controller = controller,
 +                    ),
 +            )
