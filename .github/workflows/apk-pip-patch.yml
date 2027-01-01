@@ -1,0 +1,273 @@
+name: APK PiP patch (official nightly)
+
+# Patches an OFFICIAL Fenix nightly arm64 APK with the YouTube-minimize
+# auto-PiP change (see APK_PIP_PATCH_PIPELINE_SPEC.md) -- no Gradle/Gecko
+# build. Downloads the official APK from archive.mozilla.org, decodes DEX
+# only (apktool -r), locates the home-press PiP gate by fingerprint, applies
+# the smali patch, optionally rewrites the package id for side-by-side
+# install, rebuilds, zipaligns, signs and verifies. Output stays close to
+# official size (~140MB).
+#
+# Runner: ubuntu-latest (x86_64) so the preinstalled Android SDK build-tools
+# (zipalign/apksigner/aapt2) run natively. The pipeline also auto-falls back
+# to a pure-Python zipalign and AXML manifest reader when they are missing.
+#
+# Signing: set the repository secrets APK_SIGNING_KEYSTORE_BASE64 (a PKCS12
+# or JKS keystore), plus optional APK_KEYSTORE_PASSWORD / APK_KEY_ALIAS /
+# APK_KEY_PASSWORD. With no secret the pipeline generates an ephemeral debug
+# keystore -- fine for local test installs, but such an APK can never update
+# over an official build and will not survive runner teardown.
+#
+# The job fails loudly on fingerprint drift (a nightly whose smali no longer
+# matches the recorded instruction shapes) instead of guessing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: Explicit official APK URL (empty = resolve latest)
+        required: false
+        type: string
+        default: ""
+      date:
+        description: Resolve the latest build for this date (YYYY-MM-DD, empty = latest overall)
+        required: false
+        type: string
+        default: ""
+      expected_package_id:
+        description: Package id for the patched APK (side-by-side install)
+        required: false
+        type: string
+        default: org.mozilla.fenix.brj
+      debug_logs:
+        description: Include Log.d("PipYt", ...) breadcrumbs (off by default)
+        required: false
+        type: boolean
+        default: false
+      retention_days:
+        description: Days to keep the uploaded APK
+        required: false
+        type: string
+        default: "30"
+  schedule:
+    - cron: "30 6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apk-pip-patch-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+  APKTOOL_VERSION: "3.0.3"
+
+jobs:
+  patch:
+    name: Patch official nightly (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Resolve options
+        id: opts
+        env:
+          # Inputs apply their declared defaults for dispatches; scheduled runs
+          # get empty strings and fall back via ${VAR:-default}.
+          IN_APK_URL: ${{ inputs.apk_url }}
+          IN_DATE: ${{ inputs.date }}
+          IN_PACKAGE_ID: ${{ inputs.expected_package_id }}
+          IN_DEBUG_LOGS: ${{ inputs.debug_logs }}
+          IN_RETENTION_DAYS: ${{ inputs.retention_days }}
+        run: |
+          {
+            echo "apk_url=${IN_APK_URL:-}"
+            echo "date=${IN_DATE:-}"
+            echo "package_id=${IN_PACKAGE_ID:-org.mozilla.fenix.brj}"
+            echo "debug_logs=${IN_DEBUG_LOGS:-false}"
+            echo "retention_days=${IN_RETENTION_DAYS:-30}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out this repo's pipeline
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Check host tools and disk
+        run: |
+          missing=""
+          for tool in git python3 java curl jq sha256sum; do
+            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::host is missing:$missing"
+            exit 1
+          fi
+          df -h / "$GITHUB_WORKSPACE"
+
+      # The runner image ships an Android SDK; use its newest build-tools for
+      # zipalign/apksigner/aapt2 (all x86_64-native on this runner).
+      - name: Locate Android build-tools
+        run: |
+          bt="$(ls -d /usr/local/lib/android/sdk/build-tools/* 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$bt" ]; then
+            echo "::error::no Android build-tools in the runner image"
+            exit 1
+          fi
+          echo "ANDROID_BUILD_TOOLS=$bt" >> "$GITHUB_ENV"
+          echo "$bt" >> "$GITHUB_PATH"
+          "$bt/zipalign" 2>&1 | head -1 || true
+          "$bt/apksigner" --version
+
+      # apktool is not preinstalled; pin the jar and cache it.
+      - name: Restore apktool cache
+        id: apktool-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/apktool-pipeline
+          key: apktool-${{ runner.os }}-${{ env.APKTOOL_VERSION }}
+
+      - name: Install apktool
+        run: |
+          set -euo pipefail
+          dest="$HOME/.cache/apktool-pipeline"
+          mkdir -p "$dest"
+          if [ ! -f "$dest/apktool.jar" ]; then
+            curl -fsSL -o "$dest/apktool.jar" \
+              "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+          fi
+          printf '#!/bin/sh\nexec java -jar %s/apktool.jar "$@"\n' "$dest" > "$dest/apktool"
+          chmod +x "$dest/apktool"
+          echo "$dest" >> "$GITHUB_PATH"
+          "$dest/apktool" --version | head -1
+
+      - name: Save apktool cache
+        if: steps.apktool-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/apktool-pipeline
+          key: ${{ steps.apktool-cache.outputs.cache-primary-key }}
+
+      # Resolve first so the ~140MB source download can be cached across runs
+      # keyed by the exact URL (an explicit apk_url input pins the cache too).
+      - name: Resolve source APK URL
+        id: resolve
+        env:
+          APK_URL: ${{ steps.opts.outputs.apk_url }}
+          DATE: ${{ steps.opts.outputs.date }}
+        run: |
+          set -euo pipefail
+          if [ -n "$APK_URL" ]; then
+            url="$APK_URL"
+          elif [ -n "$DATE" ]; then
+            url="$(python3 pipeline/apk_pip_patch.py resolve --date "$DATE" | jq -r .url)"
+          else
+            url="$(python3 pipeline/apk_pip_patch.py resolve | jq -r .url)"
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "source: $url"
+
+      - name: Restore source APK cache
+        id: apk-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ runner.temp }}/patch-work/source.apk
+            ${{ runner.temp }}/patch-work/source.url
+          key: fenix-source-apk-${{ steps.resolve.outputs.url }}
+
+      - name: Run patch pipeline
+        env:
+          APK_URL: ${{ steps.resolve.outputs.url }}
+          PACKAGE_ID: ${{ steps.opts.outputs.package_id }}
+          DEBUG_LOGS: ${{ steps.opts.outputs.debug_logs }}
+          KEYSTORE_BASE64: ${{ secrets.APK_SIGNING_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.APK_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.APK_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          workdir="$RUNNER_TEMP/patch-work"
+          mkdir -p "$workdir" dist
+          # Seed the cache check: if the cached source.url matches the resolved
+          # URL the pipeline reuses source.apk and skips the 140MB download.
+          if [ -f "$workdir/source.url" ]; then
+            echo "cached source: $(cat "$workdir/source.url")"
+          fi
+          args=(run
+            --workdir "$workdir"
+            --apk-url "$APK_URL"
+            --package-id "$PACKAGE_ID"
+            --out "$GITHUB_WORKSPACE/dist/firefox-nightly-arm64-v8a-patched.apk"
+            --report "$GITHUB_WORKSPACE/dist/patch-report.json")
+          if [ "$DEBUG_LOGS" = "true" ]; then
+            args+=(--debug-logs)
+          fi
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$workdir/signing.keystore"
+            args+=(--keystore "$workdir/signing.keystore")
+            args+=(--keystore-password "${KEYSTORE_PASSWORD:-android}")
+            args+=(--key-alias "${KEY_ALIAS:-androiddebugkey}")
+            args+=(--key-password "${KEY_PASSWORD:-${KEYSTORE_PASSWORD:-android}}")
+          else
+            echo "::warning::APK_SIGNING_KEYSTORE_BASE64 not set; using an ephemeral generated debug keystore"
+          fi
+          python3 pipeline/apk_pip_patch.py "${args[@]}"
+
+      # actions/cache only saves in post-job hooks; checkpoint the downloaded
+      # source APK right after the pipeline so a later failure (e.g. during
+      # upload) does not force the next run to re-download 140MB.
+      - name: Check source cache state
+        id: cache-state
+        if: ${{ always() && !cancelled() }}
+        run: |
+          if [ -f "$RUNNER_TEMP/patch-work/source.apk" ]; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "save=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save source APK cache
+        if: steps.cache-state.outputs.save == 'true' && steps.apk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ runner.temp }}/patch-work/source.apk
+            ${{ runner.temp }}/patch-work/source.url
+          key: ${{ steps.apk-cache.outputs.cache-primary-key }}
+
+      - name: Summarize
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          r = json.load(open("dist/patch-report.json"))
+          c = r.get("patch", {}).get("captures", {})
+          print("### Patched Fenix nightly APK (YouTube-minimize auto-PiP)")
+          print()
+          print(f"- source: `{r['source']['url']}`")
+          print(f"- source sha256: `{r['source']['sha256']}`")
+          print(f"- fingerprint strategy: `{c.get('strategy')}` on `{c.get('file')}` `{c.get('method')}`")
+          print(f"- package id: `{r.get('final_package')}`")
+          print(f"- output: `{r['output']['path']}` ({r['output']['size_bytes']} bytes)")
+          print(f"- output sha256: `{r['output']['sha256']}`")
+          print(f"- signer cert sha256: `{r.get('signing', {}).get('certificate_sha256')}`")
+          print(f"- duration: {r.get('duration_s')}s")
+          PY
+
+      - name: Upload patched APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: firefox-nightly-arm64-v8a-patched
+          path: |
+            dist/firefox-nightly-arm64-v8a-patched.apk
+            dist/patch-report.json
+          if-no-files-found: error
+          retention-days: ${{ steps.opts.outputs.retention_days }}
+          compression-level: 0

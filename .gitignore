@@ -1,0 +1,5 @@
+# Local pipeline scratch: downloaded source APKs, decoded trees, build
+# intermediates, generated keystores and reports (regenerable).
+.cache/
+__pycache__/
+*.pyc
