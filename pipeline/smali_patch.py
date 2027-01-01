@@ -506,8 +506,17 @@ def _dbg_sb(dA, dB, parts):
 
 
 def rewrite_method(m: Method, cap: Captures, url_field: str, paused_field: str,
-                   debug_logs: bool = False):
-    """Return the new full-file line list with the gate relaxed."""
+                   debug_logs: bool = False, auto_enter: bool = False):
+    """Return the new full-file line list with the gate relaxed.
+
+    auto_enter: inject the API>=31 setAutoEnterEnabled(true) guard into the
+    PictureInPictureParams.Builder chain. OFF by default: device testing
+    showed enterPictureInPictureMode() returning false when the params carry
+    autoEnterEnabled while being passed to a manual onUserLeaveHint entry
+    (auto-enter is meant to be registered via setPictureInPictureParams()
+    ahead of leaving, not passed at call time). The official gate uses plain
+    params; keep that behavior unless explicitly requested.
+    """
     lines = list(m.lines)
 
     # register allocation: new locals start at the old .locals count
@@ -525,7 +534,7 @@ def rewrite_method(m: Method, cap: Captures, url_field: str, paused_field: str,
     if debug_logs and cap.hsf_iget_i is None:
         debug_ok = False
         debug_skip_reason = "hasSystemFeature iget not attributable to the gate register"
-    need = 7 + (2 if debug_ok else 0)
+    need = 4 + (3 if auto_enter else 0) + (2 if debug_ok else 0)
     if n + need + 1 > 16:
         if debug_ok:
             raise PatchError(
@@ -538,9 +547,10 @@ def rewrite_method(m: Method, cap: Captures, url_field: str, paused_field: str,
         )
     new_regs = [f"v{n + k}" for k in range(need)]
     r_tab, r_pb, r_tmp, r_paused_c = new_regs[0:4]
-    r_sdk, r_30, r_true = new_regs[4:7]
+    if auto_enter:
+        r_sdk, r_30, r_true = new_regs[4:7]
     # debug breadcrumbs use dedicated registers the original code never touches
-    dA, dB = (new_regs[7], new_regs[8]) if debug_ok else (None, None)
+    dA, dB = (new_regs[-2], new_regs[-1]) if debug_ok else (None, None)
     cap.debug_ok = debug_ok
     cap.debug_skip_reason = debug_skip_reason
     cap.debug_regs = [dA, dB] if debug_ok else None
@@ -656,8 +666,9 @@ def rewrite_method(m: Method, cap: Captures, url_field: str, paused_field: str,
                       _dbg_sb(dA, dB, [("str", "onHomePressed: enterPip="),
                                        ("bool", "p0")])))
 
-    # 6) builder: SDK_INT >= 31 guard -> setAutoEnterEnabled(true)
-    guard = f"""    sget {r_sdk}, Landroid/os/Build$VERSION;->SDK_INT:I
+    # 6) builder: SDK_INT >= 31 guard -> setAutoEnterEnabled(true) (opt-in)
+    if auto_enter:
+        guard = f"""    sget {r_sdk}, Landroid/os/Build$VERSION;->SDK_INT:I
     const/16 {r_30}, 30
     if-le {r_sdk}, {r_30}, {L_skip}
     const/4 {r_true}, 0x1
@@ -665,7 +676,7 @@ def rewrite_method(m: Method, cap: Captures, url_field: str, paused_field: str,
     move-result-object {cap.builder_reg}
     {L_skip}
 """
-    edits.append(("insert_before", cap.builder_build_i, guard))
+        edits.append(("insert_before", cap.builder_build_i, guard))
 
     # ---- apply edits (descending index order so earlier indices stay valid) ----
     for kind, idx, payload in sorted(edits, key=lambda e: -e[1]):
@@ -739,7 +750,8 @@ def find_target_method(smali_dirs, strategy: str = "auto"):
     )
 
 
-def patch_tree(workdir: str, smali_dirs, hosts=None, debug_logs=False, dry_run=False) -> dict:
+def patch_tree(workdir: str, smali_dirs, hosts=None, debug_logs=False, auto_enter=False,
+               dry_run=False) -> dict:
     """Locate, verify and patch the target method; add the helper class.
 
     Returns a report dict.
@@ -804,7 +816,8 @@ def patch_tree(workdir: str, smali_dirs, hosts=None, debug_logs=False, dry_run=F
     if dry_run:
         return {"patched": True, "dry_run": True, "captures": captures}
 
-    new_lines = rewrite_method(m, cap, url_field, paused_field, debug_logs=debug_logs)
+    new_lines = rewrite_method(m, cap, url_field, paused_field, debug_logs=debug_logs,
+                               auto_enter=auto_enter)
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(new_lines) + "\n")
 
@@ -826,6 +839,7 @@ def patch_tree(workdir: str, smali_dirs, hosts=None, debug_logs=False, dry_run=F
 
     captures["helper_class_file"] = os.path.relpath(helper_path, workdir)
     captures["debug_logs"] = bool(getattr(cap, "debug_ok", False))
+    captures["auto_enter"] = bool(auto_enter)
     if debug_logs and not getattr(cap, "debug_ok", False):
         captures["debug_skipped"] = getattr(cap, "debug_skip_reason", "unknown")
     if debug_logs:

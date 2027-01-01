@@ -411,6 +411,7 @@ def cmd_run(args):
         workdir, smali_dirs,
         hosts=hosts_cfg.get("hosts"),
         debug_logs=args.debug_logs,
+        auto_enter=args.auto_enter,
     )
     if not patch_rep.get("patched"):
         die(f"step 3-4: patch did not apply: {patch_rep}")
@@ -615,6 +616,10 @@ def main():
     rr.add_argument("--hosts-config", help="JSON file {hosts:[...], subdomain_suffix:...}")
     rr.add_argument("--debug-logs", action="store_true",
                     help="include Log.d(\"PipYt\", ...) breadcrumbs (off by default)")
+    rr.add_argument("--auto-enter", action="store_true",
+                    help="set setAutoEnterEnabled(true) on API>=31 params (off by default: "
+                         "device testing showed manual onUserLeaveHint entry returning false "
+                         "with autoEnter params; plain params match official behavior)")
     rr.add_argument("--out", help="output APK path")
     rr.add_argument("--report", help="patch-report.json path")
     rr.add_argument("--keep", action="store_true", help="keep the decoded tree")
